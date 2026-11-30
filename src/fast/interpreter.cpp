@@ -1575,6 +1575,13 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
             mRdp->textures_changed[i] = false;
             return;
         }
+        // A tile out of the middle of one: the draw's UVs are offset to the tile's origin.
+        if (mRdp->loaded_texture[tmemIdex].fb_tile) {
+            Flush();
+            mRapi->SelectTextureFb(FrameBufferToSample(mRdp->loaded_texture[tmemIdex].fb_id));
+            mRdp->textures_changed[i] = false;
+            return;
+        }
     }
 
     if (origAddr == nullptr) {
@@ -2260,6 +2267,9 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
 
     uint32_t tm = 0;
     uint32_t tex_width[2], tex_height[2], tex_width2[2], tex_height2[2];
+    uint32_t fbTileX[2] = {}, fbTileY[2] = {};
+    uint8_t fbTileWrapS[2] = {}, fbTileWrapT[2] = {};
+    bool fbTileGameDepth[2] = {};
     uint32_t effective_tile[2];
 
     for (int i = 0; i < 2; i++) {
@@ -2368,6 +2378,19 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
                 tex_height[i] = tex_height2[i];
             }
 
+            // A tile out of a framebuffer samples the whole framebuffer, from the tile's origin in it.
+            const auto& loadedTile = mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index];
+            const auto fbTile = loadedTile.fb_tile ? mFrameBuffers.find(loadedTile.fb_id) : mFrameBuffers.end();
+            if (fbTile != mFrameBuffers.end()) {
+                tex_width[i] = tex_width2[i] = fbTile->second.orig_width;
+                tex_height[i] = tex_height2[i] = fbTile->second.orig_height;
+                fbTileX[i] = loadedTile.fb_x;
+                fbTileY[i] = loadedTile.fb_y;
+                fbTileWrapS[i] = cms == G_TX_WRAP ? mRdp->texture_tile[tile].masks : 0;
+                fbTileWrapT[i] = cmt == G_TX_WRAP ? mRdp->texture_tile[tile].maskt : 0;
+                fbTileGameDepth[i] = fbTile->second.gameDepth;
+            }
+
             uint32_t tex_width1 = tex_width[i] << (cms & G_TX_MIRROR);
             uint32_t tex_height1 = tex_height[i] << (cmt & G_TX_MIRROR);
 
@@ -2442,6 +2465,29 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
 
     struct GfxClipParameters clip_parameters = mRapi->GetClipParameters();
 
+    // A framebuffer tile is sampled in place, so the wrap its mask gives it in TMEM is done per triangle: the triangle
+    // moves by whole periods into the tile. One that crosses a period still samples past the tile.
+    float fbWrapU[2] = {}, fbWrapV[2] = {};
+    const auto firstPeriod = [](float lowest, int shift, float origin, uint8_t mask) {
+        lowest /= 32.0f;
+        if (shift != 0) {
+            lowest = shift <= 10 ? lowest / (1 << shift) : lowest * (1 << (16 - shift));
+        }
+        const float period = (float)(1 << mask);
+        return floorf((lowest - origin / 4.0f) / period) * period;
+    };
+    for (int t = 0; t < 2; t++) {
+        const auto& wrapTile = mRdp->texture_tile[effective_tile[t]];
+        if (usedTextures[t] && fbTileWrapS[t] != 0) {
+            fbWrapU[t] = firstPeriod(std::min({ v_arr[0]->u, v_arr[1]->u, v_arr[2]->u }), wrapTile.shifts, wrapTile.uls,
+                                     fbTileWrapS[t]);
+        }
+        if (usedTextures[t] && fbTileWrapT[t] != 0) {
+            fbWrapV[t] = firstPeriod(std::min({ v_arr[0]->v, v_arr[1]->v, v_arr[2]->v }), wrapTile.shiftt, wrapTile.ult,
+                                     fbTileWrapT[t]);
+        }
+    }
+
     for (int i = 0; i < 3; i++) {
         float z = v_arr[i]->z, w = v_arr[i]->w;
         if (clip_parameters.z_is_from_0_to_1) {
@@ -2480,6 +2526,8 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
 
             u -= mRdp->texture_tile[uv_tile].uls / 4.0f;
             v -= mRdp->texture_tile[uv_tile].ult / 4.0f;
+            u += fbTileX[t] - fbWrapU[t];
+            v += fbTileY[t] - fbWrapV[t];
 
             if ((mRdp->other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT) {
                 // Linear filter adds 0.5f to the coordinates
@@ -2489,7 +2537,12 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
                 }
             }
 
-            mBufVbo[mBufVboLen++] = u / tex_width[t];
+            float s = u / tex_width[t];
+            if (fbTileGameDepth[t]) {
+                // The game framebuffer's fit: the screen's width is fitted to the window's aspect ratio
+                s = 0.5f + (s - 0.5f) * mGameAspectRatio / ((float)mCurDimensions.width / (float)mCurDimensions.height);
+            }
+            mBufVbo[mBufVboLen++] = s;
             mBufVbo[mBufVboLen++] = v / tex_height[t];
 
             bool clampS = tm & (1 << 2 * t);
@@ -2995,6 +3048,7 @@ void Interpreter::GfxDpLoadBlock(uint8_t tile, uint32_t uls, uint32_t ult, uint3
     mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].tex_flags = mRdp->texture_to_load.tex_flags;
     mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].raw_tex_metadata = mRdp->texture_to_load.raw_tex_metadata;
     mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].addr = mRdp->texture_to_load.addr;
+    mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].fb_tile = false;
     RecordTmemLoad(mRdp, mRdp->texture_tile[tile].tmem, orig_size_bytes, mRdp->texture_to_load.addr, true);
     mTileState++;
     // fprintf(stderr, "GfxDpLoadBlock: line_size = 0x%x; orig = 0x%x; bpp=%d; lrs=%d\n", size_bytes,
@@ -3070,6 +3124,13 @@ void Interpreter::GfxDpLoadTile(uint8_t tile, uint32_t uls, uint32_t ult, uint32
     mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].tex_flags = mRdp->texture_to_load.tex_flags;
     mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].raw_tex_metadata = mRdp->texture_to_load.raw_tex_metadata;
     mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].addr = mRdp->texture_to_load.addr + start_offset_bytes;
+    auto fbIt = mFbTextures.find((uintptr_t)mRdp->texture_to_load.addr);
+    mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].fb_tile = fbIt != mFbTextures.end();
+    if (fbIt != mFbTextures.end()) {
+        mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].fb_id = fbIt->second;
+        mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].fb_x = offset_x;
+        mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].fb_y = offset_y;
+    }
     RecordTmemLoad(mRdp, mRdp->texture_tile[tile].tmem, orig_size_bytes,
                    mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].addr,
                    offset_x == 0 && tile_width == full_image_width);
@@ -3370,6 +3431,7 @@ void Interpreter::GfxDpImageRectangle(int32_t tile, int32_t w, int32_t h, int32_
 
     auto& loadtex = mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index];
     loadtex.raw_tex_metadata = {};
+    loadtex.fb_tile = false;
     loadtex.full_image_line_size_bytes = loadtex.line_size_bytes = mRdp->texture_tile[tile].line_size_bytes;
     loadtex.size_bytes = loadtex.orig_size_bytes = loadtex.line_size_bytes * h;
 

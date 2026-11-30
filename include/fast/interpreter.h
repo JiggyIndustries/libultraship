@@ -292,6 +292,10 @@ struct RDP {
         struct RawTexMetadata raw_tex_metadata;
         bool masked;
         bool blended;
+        // A tile loaded out of a registered framebuffer (mFbTextures): which one, and the tile's origin in it.
+        bool fb_tile;
+        int fb_id;
+        uint32_t fb_x, fb_y;
     } loaded_texture[2];
     struct {
         uint8_t fmt;
