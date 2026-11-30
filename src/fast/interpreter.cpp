@@ -1864,7 +1864,7 @@ float Interpreter::AdjXForAspectRatio(float x) const {
         (!mActiveFrameBuffer->second.resize || mActiveFrameBuffer->second.forceFixedAspect)) {
         return x;
     } else {
-        return x * (4.0f / 3.0f) / ((float)mCurDimensions.width / (float)mCurDimensions.height);
+        return x * mGameAspectRatio / ((float)mCurDimensions.width / (float)mCurDimensions.height);
     }
 }
 

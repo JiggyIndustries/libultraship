@@ -172,6 +172,9 @@ class Fast3dGui : public Ship::Gui {
      */
     int16_t GetIntegerScaleFactor();
 
+    uint32_t mOutputWidth = 0; ///< mCurDimensions before the letterbox for a game picture wider than the output.
+    uint32_t mOutputHeight = 0;
+
     std::unordered_map<std::string, Ship::GuiTextureMetadata> mGuiTextures; ///< Cached GPU texture registry.
 };
 } // namespace Fast

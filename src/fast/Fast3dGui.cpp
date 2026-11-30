@@ -356,6 +356,13 @@ void Fast3dGui::CalculateGameViewport() {
         }
     }
 
+    // The picture is never narrower than the game composes it: a narrower output is letterboxed
+    mOutputWidth = interpreter->mCurDimensions.width;
+    mOutputHeight = interpreter->mCurDimensions.height;
+    if ((float)mOutputWidth / (float)mOutputHeight < interpreter->mGameAspectRatio * 0.999f) {
+        interpreter->mCurDimensions.height = (uint32_t)((float)mOutputWidth / interpreter->mGameAspectRatio);
+    }
+
     ImGui::End();
 }
 
@@ -377,6 +384,7 @@ void Fast3dGui::DrawGame() {
     ImVec2 size = ImGui::GetContentRegionAvail();
     ImVec2 pos = ImVec2(0, 0);
     const auto interpreter = mInterpreter.lock().get();
+    bool stretched = false;
 
     if (Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(CVAR_LOW_RES_MODE, 0) ==
         1) { // N64 Mode takes priority
@@ -389,8 +397,8 @@ void Fast3dGui::DrawGame() {
                 CVAR_PREFIX_ADVANCED_RESOLUTION ".PixelPerfectMode", 0)) {
             if (!Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(
                     CVAR_PREFIX_ADVANCED_RESOLUTION ".IgnoreAspectCorrection", 0)) {
-                float sWdth = size.y * interpreter->mCurDimensions.width / interpreter->mCurDimensions.height;
-                float sHght = size.x * interpreter->mCurDimensions.height / interpreter->mCurDimensions.width;
+                float sWdth = size.y * mOutputWidth / mOutputHeight;
+                float sHght = size.x * mOutputHeight / mOutputWidth;
 
                 float sPosX = floor(size.x / 2.0f - sWdth / 2.0f);
                 float sPosY = floor(size.y / 2.0f - sHght / 2.0f);
@@ -404,6 +412,8 @@ void Fast3dGui::DrawGame() {
                 }
                 pos = ImVec2(sPosX, sPosY);
                 size = ImVec2(sWdth, sHght);
+            } else {
+                stretched = true;
             }
         } else { // in pixel perfect mode it's much easier
             const int factor = GetIntegerScaleFactor();
@@ -413,6 +423,13 @@ void Fast3dGui::DrawGame() {
             size = ImVec2(float(interpreter->mCurDimensions.width) * factor,
                           float(interpreter->mCurDimensions.height) * factor);
         }
+    }
+    // A game picture wider than its output is letterboxed in it
+    const float pictureAspect = (float)interpreter->mCurDimensions.width / (float)interpreter->mCurDimensions.height;
+    if (!stretched && (float)mOutputWidth / (float)mOutputHeight < pictureAspect * 0.999f) {
+        const float height = floor(size.x / pictureAspect);
+        pos.y += floor((size.y - height) / 2.0f);
+        size.y = height;
     }
     uintptr_t fb = Ship::Context::GetRawInstance()->GetWindow()->GetGfxFrameBuffer();
     if (fb) {

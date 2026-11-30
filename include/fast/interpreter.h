@@ -561,6 +561,7 @@ class Interpreter {
     XYWidthHeight mGameWindowViewport{};   // gfx_current_game_window_viewport;
     XYWidthHeight mNativeDimensions{};     // gfx_native_dimensions;
     XYWidthHeight mPrevNativeDimensions{}; // gfx_prev_native_dimensions;
+    float mGameAspectRatio = 4.0f / 3.0f;  // what the game composes its picture for
     uintptr_t mGfxFrameBuffer{};
 
     unsigned int mMsaaLevel = 1;
