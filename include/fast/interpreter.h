@@ -82,6 +82,7 @@ enum class ShaderOpts {
     TEXEL1_BLEND,
     PRIM_DEPTH,
     MIP_LOD,      // TEXEL1 is TEXEL0's next mip level
+    FB_INTENSITY, // TEXEL0 is a framebuffer read through an 8-bit I or CI tile: its red is its alpha too
     PRISM_SHADER, // 16-bit width
     MAX
 };
@@ -116,6 +117,7 @@ struct CCFeatures {
     bool opt_grayscale;
     bool opt_prim_depth;
     bool opt_mip_lod;
+    bool opt_fb_intensity;
     bool usedTextures[2];
     bool used_masks[2];
     bool used_blend[2];
@@ -138,7 +140,7 @@ class GfxRenderingAPI;
 class GfxWindowBackend;
 
 constexpr size_t MAX_SEGMENT_POINTERS = 16;
-constexpr size_t SHADER_ID_SHIFT = 18;
+constexpr size_t SHADER_ID_SHIFT = 19;
 constexpr int16_t ShaderIdUnmask(uint64_t id) {
     return (id >> SHADER_ID_SHIFT) & 0xFFFF;
 }

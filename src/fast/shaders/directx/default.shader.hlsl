@@ -266,6 +266,7 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
                 @end
             @end
 
+            // Nested rather than an elseif: prism drops the rest of the block after a taken elseif branch
             @if(i == 0 && o_mip_lod)
                 float4 texVal0 = SampleTexel0Lod(tc0, lodTile0);
                 @if(o_masks[0])
@@ -276,7 +277,8 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
                     @end
                     texVal0 = lerp(texVal0, blendVal0, g_textureMask0.Sample(g_sampler0, tc0).a);
                 @end
-            @elseif(o_three_point_filtering)
+            @else
+            @if(o_three_point_filtering)
                 float4 texVal@{i};
                 if (textures[@{i}].linear_filtering) {
                     @if(o_masks[i])
@@ -315,6 +317,11 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
                     @end
                     texVal@{i} = lerp(texVal@{i}, blendVal@{i}, g_textureMask@{i}.Sample(g_sampler@{i}, tc@{i}).a);
                 @end
+            @end
+            @end
+
+            @if(i == 0 && o_fb_intensity)
+                texVal0.a = texVal0.r;
             @end
         @end
     @end

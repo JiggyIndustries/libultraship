@@ -2229,6 +2229,14 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     if (use_prim_depth) {
         cc_options |= SHADER_OPT(PRIM_DEPTH);
     }
+    if (!mFbTextures.empty()) {
+        const auto& tile0 = mRdp->texture_tile[mRdp->first_tile_index];
+        const auto& loaded0 = mRdp->loaded_texture[tile0.tmem_index];
+        if (tile0.siz == G_IM_SIZ_8b && (tile0.fmt == G_IM_FMT_I || tile0.fmt == G_IM_FMT_CI) &&
+            (loaded0.fb_tile || mFbTextures.contains((uintptr_t)loaded0.addr))) {
+            cc_options |= SHADER_OPT(FB_INTENSITY);
+        }
+    }
     const uint32_t mipModeH = mRdp->other_mode_h & (G_TL_LOD | (3U << G_MDSFT_CYCLETYPE));
     if (mMipChain.tileState != mTileState || mMipChain.modeH != mipModeH ||
         mMipChain.baseTile != mRdp->first_tile_index || mMipChain.level != mRsp->texture_level) {
@@ -5932,6 +5940,7 @@ void gfx_cc_get_features(uint64_t shader_id0, uint64_t shader_id1, struct CCFeat
     cc_features->opt_grayscale = (shader_id1 & SHADER_OPT(GRAYSCALE)) != 0;
     cc_features->opt_prim_depth = (shader_id1 & SHADER_OPT(PRIM_DEPTH)) != 0;
     cc_features->opt_mip_lod = (shader_id1 & SHADER_OPT(MIP_LOD)) != 0;
+    cc_features->opt_fb_intensity = (shader_id1 & SHADER_OPT(FB_INTENSITY)) != 0;
 
     cc_features->clamp[0][0] = shader_id1 & SHADER_OPT(TEXEL0_CLAMP_S);
     cc_features->clamp[0][1] = shader_id1 & SHADER_OPT(TEXEL0_CLAMP_T);

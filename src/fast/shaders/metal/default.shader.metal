@@ -271,6 +271,10 @@ fragment FragOut fragmentShader(
 
                 texVal@{i} = mix(texVal@{i}, blendVal@{i}, maskVal@{i}.w);
             @end
+
+            @if(i == 0 && o_fb_intensity)
+                texVal0.w = texVal0.x;
+            @end
         @end
     @end
 

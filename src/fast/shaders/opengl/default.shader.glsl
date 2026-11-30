@@ -265,6 +265,10 @@
 
                     texVal@{i} = mix(texVal@{i}, blendVal@{i}, maskVal@{i}.a);
                 @end
+
+                @if(i == 0 && o_fb_intensity)
+                    texVal0.a = texVal0.r;
+                @end
             @end
         @end
 
