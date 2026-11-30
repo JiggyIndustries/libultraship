@@ -234,9 +234,11 @@ struct RawTexMetadata {
 
 #define MAX_LIGHTS 32
 #define MAX_VERTICES 64
+// F3DEX2 pushes into the task's 1 KB dram stack (SP_DRAM_STACK_SIZE8): 16 matrices, plus the current one
+#define MAX_MATRIX_STACK_SIZE 17
 
 struct RSP {
-    float modelview_matrix_stack[11][4][4];
+    float modelview_matrix_stack[MAX_MATRIX_STACK_SIZE][4][4];
     uint8_t modelview_matrix_stack_size;
 
     float MP_matrix[4][4];

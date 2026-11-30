@@ -1826,7 +1826,7 @@ void Interpreter::GfxSpMatrix(uint8_t parameters, const int32_t* addr) {
             MatrixMul(mRsp->P_matrix, matrix, mRsp->P_matrix);
         }
     } else { // G_MTX_MODELVIEW
-        if ((parameters & mtx_push) && mRsp->modelview_matrix_stack_size < 11) {
+        if ((parameters & mtx_push) && mRsp->modelview_matrix_stack_size < MAX_MATRIX_STACK_SIZE) {
             ++mRsp->modelview_matrix_stack_size;
             memcpy(mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1],
                    mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 2], sizeof(matrix));
