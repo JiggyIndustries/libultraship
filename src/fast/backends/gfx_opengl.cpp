@@ -898,6 +898,14 @@ void GfxRenderingAPIOGL::StartDrawToFramebuffer(int fb_id, float noise_scale) {
     mCurrentFrameBuffer = fb_id;
 }
 
+void GfxRenderingAPIOGL::ShareDepthBuffer(int fb_id, int depth_fb_id) {
+    // The renderbuffer keeps its name when it is resized, so attaching it once is enough
+    glBindFramebuffer(GL_FRAMEBUFFER, mFrameBuffers[fb_id].fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
+                              mFrameBuffers[depth_fb_id].rbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, mFrameBuffers[mCurrentFrameBuffer].fbo);
+}
+
 void GfxRenderingAPIOGL::ClearFramebuffer(bool color, bool depth) {
     if (mLastScissorEnabled != 0) {
         mLastScissorEnabled = 0;

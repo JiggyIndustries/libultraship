@@ -907,7 +907,8 @@ void GfxRenderingAPIMetal::UpdateFramebufferParameters(int fb_id, uint32_t width
             fb.mRenderPassDescriptor->depthAttachment()->setTexture(fb.mMsaaDepthTexture);
             fb.mRenderPassDescriptor->depthAttachment()->setResolveTexture(fb.mDepthTexture);
             fb.mRenderPassDescriptor->depthAttachment()->setLoadAction(MTL::LoadActionLoad);
-            fb.mRenderPassDescriptor->depthAttachment()->setStoreAction(MTL::StoreActionMultisampleResolve);
+            fb.mRenderPassDescriptor->depthAttachment()->setStoreAction(
+                fb.mDepthShared ? MTL::StoreActionStoreAndMultisampleResolve : MTL::StoreActionMultisampleResolve);
             fb.mRenderPassDescriptor->depthAttachment()->setClearDepth(1);
         } else {
             fb.mRenderPassDescriptor->depthAttachment()->setTexture(fb.mDepthTexture);
@@ -926,16 +927,61 @@ void GfxRenderingAPIMetal::UpdateFramebufferParameters(int fb_id, uint32_t width
     autorelease_pool->release();
 }
 
+// A new render pass on fb's command buffer, with none of the last one's state
+static void StartRenderPass(FramebufferMetal& fb) {
+    fb.mCommandEncoder = fb.mCommandBuffer->renderCommandEncoder(fb.mRenderPassDescriptor);
+    fb.mCommandEncoder->setDepthClipMode(MTL::DepthClipModeClamp);
+    fb.mHasEndedEncoding = false;
+    fb.mHasBoundVertexShader = false;
+    fb.mHasBoundFragShader = false;
+    fb.mLastShaderProgram = nullptr;
+    for (int i = 0; i < SHADER_MAX_TEXTURES; i++) {
+        fb.mLastBoundTextures[i] = nullptr;
+        fb.mLastBoundSamplers[i] = nullptr;
+    }
+    fb.mLastDepthTest = -1;
+    fb.mLastDepthMask = -1;
+    fb.mLastZmodeDecal = -1;
+}
+
 void GfxRenderingAPIMetal::StartDrawToFramebuffer(int fb_id, float noise_scale) {
     FramebufferMetal& fb = mFramebuffers[fb_id];
     mRenderTargetHeight = mTextures[fb.mTextureId].height;
 
+    // A pass against another framebuffer's depth buffer ends when drawing moves on from it
+    FramebufferMetal& prev_fb = mFramebuffers[mCurrentFramebuffer];
+    if (mCurrentFramebuffer != fb_id && prev_fb.mDepthFramebuffer >= 0 && prev_fb.mCommandEncoder != nullptr &&
+        !prev_fb.mHasEndedEncoding) {
+        prev_fb.mCommandEncoder->endEncoding();
+        prev_fb.mHasEndedEncoding = true;
+    }
+
     mCurrentFramebuffer = fb_id;
-    mDrawnFramebuffers.insert(fb_id);
+    if (fb.mDepthFramebuffer < 0) {
+        mDrawnFramebuffers.insert(fb_id);
+    }
     mLodDirty = true;
 
-    if (fb.mRenderTarget && fb.mCommandBuffer == nullptr && fb.mCommandEncoder == nullptr &&
-        fb.mRenderPassDescriptor != nullptr) {
+    if (fb.mDepthFramebuffer >= 0) {
+        // Encoded on the depth buffer owner's command buffer, which the owner commits, between the owner's passes.
+        // It tests against what the owner has drawn so far, and the owner's later draws test against it. The owner
+        // has to be drawn to first in the frame.
+        FramebufferMetal& depth_fb = mFramebuffers[fb.mDepthFramebuffer];
+        if (depth_fb.mCommandEncoder != nullptr && !depth_fb.mHasEndedEncoding) {
+            depth_fb.mCommandEncoder->endEncoding();
+            depth_fb.mHasEndedEncoding = true;
+        }
+        MTL::RenderPassDepthAttachmentDescriptor* depth = fb.mRenderPassDescriptor->depthAttachment();
+        depth->setTexture(depth_fb.mMsaaLevel > 1 ? depth_fb.mMsaaDepthTexture : depth_fb.mDepthTexture);
+        depth->setLoadAction(MTL::LoadActionLoad);
+        depth->setStoreAction(MTL::StoreActionStore);
+        fb.mCommandBuffer = depth_fb.mCommandBuffer;
+        StartRenderPass(fb);
+    } else if (fb.mDepthShared && fb.mHasEndedEncoding) {
+        // Back from a pass against this depth buffer
+        StartRenderPass(fb);
+    } else if (fb.mRenderTarget && fb.mCommandBuffer == nullptr && fb.mCommandEncoder == nullptr &&
+               fb.mRenderPassDescriptor != nullptr) {
         // FBs that are read back to CPU use a separate queue so
         // commit+waitUntilCompleted doesn't deadlock on enqueue ordering.
         MTL::CommandQueue* queue = fb.mUseReadbackQueue ? mReadbackQueue : mCommandQueue;
@@ -959,6 +1005,11 @@ void GfxRenderingAPIMetal::StartDrawToFramebuffer(int fb_id, float noise_scale) 
     }
 
     memcpy(mFrameUniformBuffer->contents(), &mFrameUniforms, sizeof(FrameUniforms));
+}
+
+void GfxRenderingAPIMetal::ShareDepthBuffer(int fb_id, int depth_fb_id) {
+    mFramebuffers[fb_id].mDepthFramebuffer = depth_fb_id;
+    mFramebuffers[depth_fb_id].mDepthShared = true;
 }
 
 void GfxRenderingAPIMetal::ClearFramebuffer(bool color, bool depth) {

@@ -335,6 +335,7 @@ struct RDP {
     int16_t convert_k[6]; // YUV convert coefficients (G_SETCONVERT) — K0-K5
 
     struct XYWidthHeight viewport, scissor;
+    struct XYWidthHeight viewport_game, scissor_game; // the game's values, in screen coordinates
     bool viewport_or_scissor_changed;
     void* z_buf_address;
     void* color_image_address;
@@ -383,6 +384,8 @@ struct FBInfo {
     uint32_t native_width, native_height;   // Max "native" size of the screen, used for up-scaling
     bool resize;                            // Scale to match the viewport
     bool forceFixedAspect;                  // Preserve aspect ratio even if resize is true
+    bool gameDepth;                         // Shares the game's depth buffer, size and fit. orig is the whole screen
+    int resolvedFb;                         // A gameDepth framebuffer's resolved copy, read while it is multisampled
 };
 
 struct MaskedTextureEntry {
@@ -413,8 +416,10 @@ class Interpreter {
     void SetTargetFps(int fps);
     void SetMaxFrameLatency(int latency);
     int CreateFrameBuffer(uint32_t width, uint32_t height, uint32_t native_width, uint32_t native_height,
-                          uint8_t resize, bool forceFixedAspect = false);
+                          uint8_t resize, bool forceFixedAspect = false, bool gameDepth = false);
     void SetFrameBuffer(int fb, float noiseScale);
+    void EndGameDepthFrameBuffer();
+    int FrameBufferToSample(int fb);
     void CopyFrameBuffer(int fb_dst_id, int fb_src_id, bool copyOnce, bool* hasCopiedPtr);
     void ResetFrameBuffer();
     void AdjustPixelDepthCoordinates(float& x, float& y);
@@ -580,6 +585,8 @@ class Interpreter {
     bool mRendersToFb{}; // game_renders_to_framebuffer;
     std::map<int, FBInfo>::iterator mActiveFrameBuffer;
     std::map<int, FBInfo> mFrameBuffers;
+    bool mHasGameDepthFb{}; // A framebuffer shares the game's depth buffer, so the game always draws offscreen
+    int mGameDepthFb = -1;  // The gameDepth framebuffer being drawn, if any
 
     int mGameFb{};             // game_framebuffer;
     int mGameFbMsaaResolved{}; // game_framebuffer_msaa_resolved;
@@ -615,4 +622,4 @@ const char* GfxGetOpcodeName(int8_t opcode);
 extern "C" void gfx_texture_cache_clear();
 extern "C" void gfx_shader_cache_clear();
 extern "C" int gfx_create_framebuffer(uint32_t width, uint32_t height, uint32_t native_width, uint32_t native_height,
-                                      uint8_t resize, bool forceFixedAspect = false);
+                                      uint8_t resize, bool forceFixedAspect = false, bool gameDepth = false);

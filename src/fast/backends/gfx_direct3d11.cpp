@@ -1022,10 +1022,11 @@ void GfxRenderingAPIDX11::UpdateFramebufferParameters(int fb_id, uint32_t width,
 
 void GfxRenderingAPIDX11::StartDrawToFramebuffer(int fb_id, float noise_scale) {
     FramebufferDX11& fb = mFrameBuffers[fb_id];
+    const FramebufferDX11& depth_fb = fb.depth_fb_id >= 0 ? mFrameBuffers[fb.depth_fb_id] : fb;
     mRenderTargetHeight = mTextures[fb.texture_id].height;
 
     mContext->OMSetRenderTargets(1, fb.render_target_view.GetAddressOf(),
-                                 fb.has_depth_buffer ? fb.depth_stencil_view.Get() : nullptr);
+                                 depth_fb.has_depth_buffer ? depth_fb.depth_stencil_view.Get() : nullptr);
 
     mCurrentFramebuffer = fb_id;
 
@@ -1038,6 +1039,10 @@ void GfxRenderingAPIDX11::StartDrawToFramebuffer(int fb_id, float noise_scale) {
     mContext->Map(mPerFrameCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms);
     memcpy(ms.pData, &mPerFrameCbData, sizeof(PerFrameCB));
     mContext->Unmap(mPerFrameCb.Get(), 0);
+}
+
+void GfxRenderingAPIDX11::ShareDepthBuffer(int fb_id, int depth_fb_id) {
+    mFrameBuffers[fb_id].depth_fb_id = depth_fb_id;
 }
 
 void GfxRenderingAPIDX11::ClearFramebuffer(bool color, bool depth) {

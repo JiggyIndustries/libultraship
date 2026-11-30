@@ -57,6 +57,7 @@ struct FramebufferDX11 {
     uint32_t texture_id;
     bool has_depth_buffer;
     uint32_t msaa_level;
+    int depth_fb_id = -1; // Drawn against this framebuffer's depth buffer instead (ShareDepthBuffer)
 };
 
 struct ShaderProgramD3D11 {
@@ -114,6 +115,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
                                      bool opengl_invertY, bool render_target, bool has_depth_buffer,
                                      bool can_extract_depth) override;
     void StartDrawToFramebuffer(int fbId, float noiseScale) override;
+    void ShareDepthBuffer(int fbId, int depthFbId) override;
     void CopyFramebuffer(int fbDstId, int fbSrcId, int srcX0, int srcY0, int srcX1, int srcY1, int dstX0, int dstY0,
                          int dstX1, int dstY1) override;
     void ClearFramebuffer(bool color, bool depth) override;

@@ -1571,7 +1571,7 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
         auto fbIt = mFbTextures.find((uintptr_t)origAddr);
         if (fbIt != mFbTextures.end()) {
             Flush();
-            mRapi->SelectTextureFb(fbIt->second);
+            mRapi->SelectTextureFb(FrameBufferToSample(fbIt->second));
             mRdp->textures_changed[i] = false;
             return;
         }
@@ -2653,7 +2653,7 @@ void Interpreter::AdjustVIewportOrScissor(XYWidthHeight* area) {
         area->x *= RATIO_X(mActiveFrameBuffer, mCurDimensions);
         area->y *= RATIO_Y(mActiveFrameBuffer, mCurDimensions);
 
-        if (!mRendersToFb || (mMsaaLevel > 1 && mCurDimensions.width == mGameWindowViewport.width &&
+        if (!mRendersToFb || (mMsaaLevel > 1 && !mHasGameDepthFb && mCurDimensions.width == mGameWindowViewport.width &&
                               mCurDimensions.height == mGameWindowViewport.height)) {
             area->x += mGameWindowViewport.x;
             area->y += mGfxCurrentWindowDimensions.height - (mGameWindowViewport.y + mGameWindowViewport.height);
@@ -2681,6 +2681,7 @@ void Interpreter::CalcAndSetViewport(const F3DVp_t* viewport) {
     mRdp->viewport.y = y;
     mRdp->viewport.width = width;
     mRdp->viewport.height = height;
+    mRdp->viewport_game = mRdp->viewport;
 
     AdjustVIewportOrScissor(&mRdp->viewport);
 
@@ -2802,6 +2803,7 @@ void Interpreter::GfxDpSetScissor(uint32_t mode, uint32_t ulx, uint32_t uly, uin
     mRdp->scissor.y = y;
     mRdp->scissor.width = width;
     mRdp->scissor.height = height;
+    mRdp->scissor_game = mRdp->scissor;
 
     AdjustVIewportOrScissor(&mRdp->scissor);
 
@@ -4506,35 +4508,52 @@ bool gfx_set_timg_otr_filepath_handler_custom(F3DGfx** cmd0) {
     return false;
 }
 
+// The game's viewport and scissor are screen positions whatever the color image, so a new target derives them again
+static void RederiveViewportAndScissor(Interpreter* gfx) {
+    if (gfx->mRdp->viewport_game.width > 0 && gfx->mRdp->viewport_game.height > 0) {
+        gfx->mRdp->viewport = gfx->mRdp->viewport_game;
+        gfx->AdjustVIewportOrScissor(&gfx->mRdp->viewport);
+    }
+    if (gfx->mRdp->scissor_game.width > 0 && gfx->mRdp->scissor_game.height > 0) {
+        gfx->mRdp->scissor = gfx->mRdp->scissor_game;
+        gfx->AdjustVIewportOrScissor(&gfx->mRdp->scissor);
+    }
+    gfx->mRdp->viewport_or_scissor_changed = true;
+    gfx->mRenderingState.viewport = {};
+    gfx->mRenderingState.scissor = {};
+}
+
 bool gfx_set_fb_handler_custom(F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
     Interpreter* gfx = mInstance.lock().get();
     gfx->Flush();
+    gfx->EndGameDepthFrameBuffer();
 
     if (cmd->words.w1) {
         gfx->SetFrameBuffer((int32_t)cmd->words.w1, 1.0f);
         gfx->mActiveFrameBuffer = gfx->mFrameBuffers.find((int32_t)cmd->words.w1);
-        gfx->mFbActive = true;
+        // One drawn against the game's depth buffer takes the game framebuffer's fit
+        gfx->mFbActive = gfx->mGameDepthFb < 0;
     } else {
         gfx->ResetFrameBuffer();
         gfx->mFbActive = false;
         gfx->mActiveFrameBuffer = gfx->mFrameBuffers.end();
     }
+    RederiveViewportAndScissor(gfx);
     return false;
 }
 
 bool gfx_reset_fb_handler_custom(F3DGfx** cmd0) {
     Interpreter* gfx = mInstance.lock().get();
     gfx->Flush();
+    gfx->EndGameDepthFrameBuffer();
     gfx->mFbActive = false;
     gfx->mActiveFrameBuffer = gfx->mFrameBuffers.end();
     gfx->mRapi->StartDrawToFramebuffer(gfx->mRendersToFb ? gfx->mGameFb : 0,
                                        (float)gfx->mCurDimensions.height / gfx->mNativeDimensions.height);
     // Force viewport and scissor to reapply against the main framebuffer, in case a previous smaller
     // framebuffer truncated the values
-    gfx->mRdp->viewport_or_scissor_changed = true;
-    gfx->mRenderingState.viewport = {};
-    gfx->mRenderingState.scissor = {};
+    RederiveViewportAndScissor(gfx);
     return false;
 }
 
@@ -5419,7 +5438,9 @@ bool Interpreter::ViewportMatchesRendererResolution() {
     // to avoid issues with retina scaling.
     return false;
 #else
-    if (mCurDimensions.width == mGameWindowViewport.width && mCurDimensions.height == mGameWindowViewport.height) {
+    // A framebuffer that shares the game's depth buffer needs the game drawn offscreen at mCurDimensions
+    if (mCurDimensions.width == mGameWindowViewport.width && mCurDimensions.height == mGameWindowViewport.height &&
+        !mHasGameDepthFb) {
         return true;
     }
     return false;
@@ -5441,6 +5462,9 @@ void Interpreter::StartFrame() {
         mNativeDimensions.height != mPrevNativeDimensions.height) {
 
         for (auto& fb : mFrameBuffers) {
+            if (fb.second.gameDepth) {
+                continue;
+            }
             uint32_t width = fb.second.orig_width, height = fb.second.orig_height;
             if (fb.second.resize) {
                 AdjustWidthHeightForScale(width, height, fb.second.native_width, fb.second.native_height);
@@ -5474,7 +5498,22 @@ void Interpreter::StartFrame() {
         mRendersToFb = false;
     }
 
+    // A framebuffer drawn against the game's depth buffer has to match its size and sample count
+    for (auto& fb : mFrameBuffers) {
+        if (fb.second.gameDepth) {
+            mRapi->UpdateFramebufferParameters(fb.first, mCurDimensions.width, mCurDimensions.height, mMsaaLevel, true,
+                                               true, false, false);
+            if (mMsaaLevel > 1) {
+                mRapi->UpdateFramebufferParameters(fb.second.resolvedFb, mCurDimensions.width, mCurDimensions.height, 1,
+                                                   true, true, false, false);
+            }
+            fb.second.applied_width = mCurDimensions.width;
+            fb.second.applied_height = mCurDimensions.height;
+        }
+    }
+
     mFbActive = false;
+    mGameDepthFb = -1;
 }
 
 GfxExecStack g_exec_stack = {};
@@ -5608,24 +5647,51 @@ void Interpreter::SetMaxFrameLatency(int latency) {
 }
 
 int Interpreter::CreateFrameBuffer(uint32_t width, uint32_t height, uint32_t native_width, uint32_t native_height,
-                                   uint8_t resize, bool forceFixedAspect) {
+                                   uint8_t resize, bool forceFixedAspect, bool gameDepth) {
     uint32_t orig_width = width, orig_height = height;
     if (resize) {
         AdjustWidthHeightForScale(width, height, native_width, native_height);
     }
 
     int fb = mRapi->CreateFramebuffer();
-    mRapi->UpdateFramebufferParameters(fb, width, height, 1, true, true, true, true);
+    mRapi->UpdateFramebufferParameters(fb, width, height, 1, true, true, !gameDepth, !gameDepth);
 
     mFrameBuffers[fb] = {
         orig_width, orig_height, width, height, native_width, native_height, static_cast<bool>(resize), forceFixedAspect
     };
+    if (gameDepth) {
+        // Sized from the next frame on, with the game framebuffer
+        mFrameBuffers[fb].gameDepth = true;
+        mFrameBuffers[fb].resolvedFb = mRapi->CreateFramebuffer();
+        mRapi->ShareDepthBuffer(fb, mGameFb);
+        mHasGameDepthFb = true;
+    }
     return fb;
 }
 
 void Interpreter::SetFrameBuffer(int fb, float noiseScale) {
+    const auto it = mFrameBuffers.find(fb);
+    if (it != mFrameBuffers.end() && it->second.gameDepth) {
+        // Not cleared: the depth buffer is the game's
+        mRapi->StartDrawToFramebuffer(fb, (float)mCurDimensions.height / mNativeDimensions.height);
+        mGameDepthFb = fb;
+        return;
+    }
     mRapi->StartDrawToFramebuffer(fb, noiseScale);
     mRapi->ClearFramebuffer(false, true);
+}
+
+void Interpreter::EndGameDepthFrameBuffer() {
+    if (mGameDepthFb >= 0 && mMsaaLevel > 1) {
+        mRapi->ResolveMSAAColorBuffer(mFrameBuffers[mGameDepthFb].resolvedFb, mGameDepthFb);
+    }
+    mGameDepthFb = -1;
+}
+
+// A multisampled framebuffer drawn against the game's depth buffer is read from its resolved copy
+int Interpreter::FrameBufferToSample(int fb) {
+    const auto it = mFrameBuffers.find(fb);
+    return it != mFrameBuffers.end() && it->second.gameDepth && mMsaaLevel > 1 ? it->second.resolvedFb : fb;
 }
 
 void Interpreter::CopyFrameBuffer(int fb_dst_id, int fb_src_id, bool copyOnce, bool* hasCopiedPtr) {
@@ -5644,7 +5710,7 @@ void Interpreter::CopyFrameBuffer(int fb_dst_id, int fb_src_id, bool copyOnce, b
 
     // When rendering to the main window buffer or MSAA is enabled with a buffer size equal to the view port,
     // then the source coordinates must account for any docked ImGui elements
-    if (fb_src_id == 0 || (mMsaaLevel > 1 && mCurDimensions.width == mGameWindowViewport.width &&
+    if (fb_src_id == 0 || (mMsaaLevel > 1 && !mHasGameDepthFb && mCurDimensions.width == mGameWindowViewport.width &&
                            mCurDimensions.height == mGameWindowViewport.height)) {
         srcX0 = mGameWindowViewport.x;
         srcY0 = mGameWindowViewport.y;
@@ -5678,7 +5744,7 @@ void Interpreter::AdjustPixelDepthCoordinates(float& x, float& y) {
     x = x * RATIO_X(mActiveFrameBuffer, mCurDimensions) -
         (mNativeDimensions.width * RATIO_X(mActiveFrameBuffer, mCurDimensions) - mCurDimensions.width) / 2;
     y *= RATIO_Y(mActiveFrameBuffer, mCurDimensions);
-    if (!mRendersToFb || (mMsaaLevel > 1 && mCurDimensions.width == mGameWindowViewport.width &&
+    if (!mRendersToFb || (mMsaaLevel > 1 && !mHasGameDepthFb && mCurDimensions.width == mGameWindowViewport.width &&
                           mCurDimensions.height == mGameWindowViewport.height)) {
         x += mGameWindowViewport.x;
         y += mGfxCurrentWindowDimensions.height - (mGameWindowViewport.y + mGameWindowViewport.height);
@@ -5875,9 +5941,9 @@ void gfx_cc_get_features(uint64_t shader_id0, uint64_t shader_id1, struct CCFeat
 }
 
 extern "C" int gfx_create_framebuffer(uint32_t width, uint32_t height, uint32_t native_width, uint32_t native_height,
-                                      uint8_t resize, bool forceFixedAspect) {
+                                      uint8_t resize, bool forceFixedAspect, bool gameDepth) {
     return Fast::mInstance.lock().get()->CreateFrameBuffer(width, height, native_width, native_height, resize,
-                                                           forceFixedAspect);
+                                                           forceFixedAspect, gameDepth);
 }
 
 extern "C" void gfx_texture_cache_clear() {

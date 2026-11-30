@@ -111,6 +111,11 @@ struct FramebufferMetal {
     // When true, command buffer is created on the readback queue (no enqueue ordering).
     // First ReadFramebufferToCPU returns zeros and flips this; real data from frame 2+.
     bool mUseReadbackQueue = false;
+
+    // ShareDepthBuffer. This framebuffer's passes test against mDepthFramebuffer's depth buffer and are encoded on
+    // its command buffer. mDepthShared marks that owner, which stores its multisampled depth between passes.
+    int mDepthFramebuffer = -1;
+    bool mDepthShared = false;
 };
 
 struct FrameUniforms {
@@ -168,6 +173,7 @@ class GfxRenderingAPIMetal final : public GfxRenderingAPI {
                                      bool opengl_invertY, bool render_target, bool has_depth_buffer,
                                      bool can_extract_depth) override;
     void StartDrawToFramebuffer(int fbId, float noiseScale) override;
+    void ShareDepthBuffer(int fbId, int depthFbId) override;
     void CopyFramebuffer(int fbDstId, int fbSrcId, int srcX0, int srcY0, int srcX1, int srcY1, int dstX0, int dstY0,
                          int dstX1, int dstY1) override;
     void ClearFramebuffer(bool color, bool depth) override;
