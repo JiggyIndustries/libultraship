@@ -2273,7 +2273,7 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
 
         if (comb->usedTextures[i]) {
             // A texture with and without its chain are separate cache entries
-            if (i == 0 && mRenderingState.mTextures[0] != nullptr &&
+            if (i == 0 && !mTextureFbSelected && mRenderingState.mTextures[0] != nullptr &&
                 mRenderingState.mTextures[0]->first.mip_levels != mipExtraLevels) {
                 mRdp->textures_changed[0] = true;
             }
@@ -2282,6 +2282,9 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
                 mCurrentMipExtraLevels = i == 0 ? mipExtraLevels : 0;
                 ImportTexture(i, tile, false);
                 mCurrentMipExtraLevels = 0;
+                if (i == 0) {
+                    mTextureFbSelected = false;
+                }
                 if (mRdp->loaded_texture[i].masked) {
                     ImportTextureMask(SHADER_FIRST_MASK_TEXTURE + i, tile);
                 }
@@ -4614,6 +4617,7 @@ bool gfx_set_timg_fb_handler_custom(F3DGfx** cmd0) {
 
     gfx->Flush();
     gfx->mRapi->SelectTextureFb((uint32_t)cmd->words.w1);
+    gfx->mTextureFbSelected = true;
     gfx->mRdp->textures_changed[0] = false;
     gfx->mRdp->textures_changed[1] = false;
     return false;

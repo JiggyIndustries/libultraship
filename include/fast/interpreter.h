@@ -540,6 +540,7 @@ class Interpreter {
 
     bool mMipmapsEnabled = true;
     uint8_t mCurrentMipExtraLevels{};
+    bool mTextureFbSelected = false; // Slot 0 holds a framebuffer's texture (gDPSetTextureImageFB), not mTextures[0]'s
     uint32_t mImportTile = 0;
     std::vector<uint8_t> mMipDecodeBuffer;
     std::vector<uint8_t> mMipLevelBuffer;
