@@ -2180,6 +2180,8 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     bool use_noise = (mRdp->other_mode_l & (3U << G_MDSFT_ALPHACOMPARE)) == G_AC_DITHER;
     bool use_2cyc = (mRdp->other_mode_h & (3U << G_MDSFT_CYCLETYPE)) == G_CYC_2CYCLE;
     bool alpha_threshold = (mRdp->other_mode_l & (3U << G_MDSFT_ALPHACOMPARE)) == G_AC_THRESHOLD;
+    // G_AC_THRESHOLD keeps the pixels whose alpha is at least the blend color's. Texture edge, below, cuts at 8/256.
+    float alpha_threshold_value = alpha_threshold ? mRdp->blend_color.a / 255.0f : 8.0f / 256.0f;
     bool invisible =
         (mRdp->other_mode_l & (3 << 24)) == (G_BL_0 << 24) && (mRdp->other_mode_l & (3 << 20)) == (G_BL_CLR_MEM << 20);
     bool use_grayscale = mRdp->grayscale;
@@ -2412,6 +2414,11 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
         Flush();
         mRapi->SetUseAlpha(use_alpha);
         mRenderingState.alpha_blend = use_alpha;
+    }
+    if (alpha_threshold && alpha_threshold_value != mAlphaThreshold) {
+        Flush();
+        mAlphaThreshold = alpha_threshold_value;
+        mRapi->SetCurrentAlphaThreshold(mAlphaThreshold);
     }
     if (mipExtraLevels > 0) {
         // LOD per framebuffer pixel

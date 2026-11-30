@@ -63,6 +63,7 @@ void GfxRenderingAPIOGL::SetUniforms(ShaderProgram* prg) const {
 
 void GfxRenderingAPIOGL::SetPerDrawUniforms() {
     glUniform1f(mCurrentShaderProgram->prim_depth_location, mCurrentPrimDepth);
+    glUniform1f(mCurrentShaderProgram->alpha_threshold_location, mCurrentAlphaThreshold);
     if (mCurrentShaderProgram->lod_params_location >= 0) {
         glUniform4fv(mCurrentShaderProgram->lod_params_location, 1, mCurrentLodParams);
         glUniform1f(mCurrentShaderProgram->lod_max_location, mCurrentMaxLod);
@@ -521,6 +522,7 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
     prg->frameCountLocation = glGetUniformLocation(shader_program, "frame_count");
     prg->noiseScaleLocation = glGetUniformLocation(shader_program, "noise_scale");
     prg->prim_depth_location = glGetUniformLocation(shader_program, "prim_depth");
+    prg->alpha_threshold_location = glGetUniformLocation(shader_program, "alpha_threshold");
     prg->lod_params_location = glGetUniformLocation(shader_program, "uLodParams");
     prg->lod_max_location = glGetUniformLocation(shader_program, "lod_max");
     prg->texture_width_location = glGetUniformLocation(shader_program, "texture_width");

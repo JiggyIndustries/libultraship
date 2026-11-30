@@ -31,7 +31,8 @@ struct PerDrawCB {
 struct PerPrimDepthCB {
     float prim_depth;
     float lod_max;
-    float _pad[2];       // 16-byte CB alignment
+    float alpha_threshold;
+    float _pad;          // 16-byte CB alignment
     float lod_params[4]; // SetCurrentLod's params
 };
 

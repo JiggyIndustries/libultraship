@@ -36,6 +36,7 @@ struct ShaderProgram {
     GLint frameCountLocation;
     GLint noiseScaleLocation;
     GLint prim_depth_location;
+    GLint alpha_threshold_location;
     GLint lod_params_location;
     GLint lod_max_location;
     GLint texture_width_location;

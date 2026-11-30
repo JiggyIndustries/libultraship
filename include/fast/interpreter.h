@@ -545,6 +545,7 @@ class Interpreter {
     std::vector<uint8_t> mMipLevelBuffer;
     float mLodParams[4]{};
     float mLodMax{};
+    float mAlphaThreshold = 8.0f / 256.0f; // mirrors GfxRenderingAPI::mCurrentAlphaThreshold
     uint32_t mTileState{};
     struct {
         uint32_t tileState = UINT32_MAX;

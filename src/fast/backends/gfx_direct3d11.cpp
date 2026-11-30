@@ -844,10 +844,11 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
         mContext->Unmap(mPerDrawCb.Get(), 0);
     }
 
-    // G_ZS_PRIM and texture LOD: upload the cbuffer when either changed
+    // G_ZS_PRIM, the alpha threshold and texture LOD: upload the cbuffer when any changed
     if (mPrimDepthDirty || mLodDirty) {
         mPerPrimDepthCbData.prim_depth = mCurrentPrimDepth;
         mPerPrimDepthCbData.lod_max = mCurrentMaxLod;
+        mPerPrimDepthCbData.alpha_threshold = mCurrentAlphaThreshold;
         memcpy(mPerPrimDepthCbData.lod_params, mCurrentLodParams, sizeof(mCurrentLodParams));
         D3D11_MAPPED_SUBRESOURCE ms;
         ZeroMemory(&ms, sizeof(D3D11_MAPPED_SUBRESOURCE));

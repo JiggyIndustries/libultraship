@@ -130,6 +130,10 @@
     uniform float lod_max;
     @end
 
+    @if(o_alpha_threshold)
+    uniform float alpha_threshold;
+    @end
+
     uniform int texture_width[2];
     uniform int texture_height[2];
     uniform int texture_filtering[2];
@@ -338,7 +342,7 @@
 
         @if(o_alpha)
             @if(o_alpha_threshold)
-                if (texel.a < 8.0 / 256.0) discard;
+                if (texel.a < alpha_threshold) discard;
             @end
             @if(o_invisible)
                 texel.a = 0.0;

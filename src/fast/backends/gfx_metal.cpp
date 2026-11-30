@@ -575,6 +575,7 @@ void GfxRenderingAPIMetal::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, si
 
     if (textures_changed || mPrimDepthDirty || mLodDirty) {
         mDrawUniforms.prim_depth = mCurrentPrimDepth;
+        mDrawUniforms.alpha_threshold = mCurrentAlphaThreshold;
         mDrawUniforms.lod_params =
             simd::float4{ mCurrentLodParams[0], mCurrentLodParams[1], mCurrentLodParams[2], mCurrentLodParams[3] };
         mDrawUniforms.lod_max = mCurrentMaxLod;

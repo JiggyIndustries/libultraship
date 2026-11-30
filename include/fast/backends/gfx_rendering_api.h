@@ -95,6 +95,10 @@ class GfxRenderingAPI {
         mCurrentMaxLod = maxLod;
         mLodDirty = true;
     }
+    virtual void SetCurrentAlphaThreshold(float threshold) {
+        mCurrentAlphaThreshold = threshold;
+        mPrimDepthDirty = true;
+    }
 
   protected:
     int8_t mCurrentDepthTest = 0;
@@ -105,7 +109,8 @@ class GfxRenderingAPI {
     int8_t mLastZmodeDecal = -1;
     bool mSrgbMode = false;
     float mCurrentPrimDepth = 0.0f;
-    bool mPrimDepthDirty = true;
+    float mCurrentAlphaThreshold = 8.0f / 256.0f;
+    bool mPrimDepthDirty = true; // the prim depth or the alpha threshold changed
     float mCurrentLodParams[4] = {};
     float mCurrentMaxLod = 0.0f;
     bool mLodDirty = true;

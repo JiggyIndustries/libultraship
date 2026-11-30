@@ -121,6 +121,7 @@ struct FrameUniforms {
 struct DrawUniforms {
     simd::int1 textureFiltering[SHADER_MAX_TEXTURES];
     simd::float1 prim_depth;
+    simd::float1 alpha_threshold;
     simd::float4 lod_params;
     simd::float1 lod_max;
 };
