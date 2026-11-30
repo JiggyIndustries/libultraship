@@ -62,7 +62,7 @@ void ControllerStick::ClearAllMappingsForDeviceType(PhysicalDeviceType physicalD
     }
 
     for (auto id : mappingIdsToRemove) {
-        for (auto [direction, directionMappings] : mAxisDirectionMappings) {
+        for (auto& [direction, directionMappings] : mAxisDirectionMappings) {
             auto it = directionMappings.find(id);
             if (it != directionMappings.end()) {
                 directionMappings.erase(it);
