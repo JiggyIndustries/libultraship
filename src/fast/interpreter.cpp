@@ -3358,6 +3358,25 @@ void Interpreter::GfxDpTextureRectangle(int32_t ulx, int32_t uly, int32_t lrx, i
         lry += 1 << 2;
     }
 
+    // Screen fades blend the fog color at fog alpha over memory and ignore the combiner. The fog path takes shade
+    // alpha as 1, so these draw the fog color as the shade color at shade alpha instead.
+    const uint32_t saved_other_mode_l = mRdp->other_mode_l;
+    const uint32_t fogOverMemory = GBL_c1(G_BL_CLR_FOG, G_BL_A_FOG, G_BL_CLR_MEM, G_BL_1MA);
+    const bool fogFill = (mRdp->other_mode_h & (3U << G_MDSFT_CYCLETYPE)) == G_CYC_1CYCLE &&
+                         (mRdp->other_mode_l & 0xCCCC0000) == fogOverMemory; // the first cycle's blender
+    if (fogFill) {
+        for (int i = MAX_VERTICES; i < MAX_VERTICES + 4; i++) {
+            mRsp->loaded_vertices[i].color = mRdp->fog_color;
+        }
+        GfxDpSetCombineMode(color_comb(0, 0, 0, G_CCMUX_SHADE), alpha_comb(0, 0, 0, G_ACMUX_SHADE), 0, 0);
+        mRdp->other_mode_l &= 0x00FFFFFF; // P = IN, A = IN alpha, in both cycles
+        // Expand full-width fades to cover widescreen viewports. Letterboxed ones don't span the native height.
+        if (ulx <= 0 && lrx >= (int32_t)mNativeDimensions.width * 4) {
+            ulx = -1024;
+            lrx = 2048;
+        }
+    }
+
     // uls and ult are S10.5
     // dsdx and dtdy are S5.10
     // lrx, lry, ulx, uly are U10.2
@@ -3405,6 +3424,7 @@ void Interpreter::GfxDpTextureRectangle(int32_t ulx, int32_t uly, int32_t lrx, i
     }
     mRdp->first_tile_index = saved_tile;
     mRdp->combine_mode = saved_combine_mode;
+    mRdp->other_mode_l = saved_other_mode_l;
 }
 
 void Interpreter::GfxDpImageRectangle(int32_t tile, int32_t w, int32_t h, int32_t ulx, int32_t uly, int16_t uls,
