@@ -1028,6 +1028,13 @@ void GfxRenderingAPIDX11::StartDrawToFramebuffer(int fb_id, float noise_scale) {
     mContext->OMSetRenderTargets(1, fb.render_target_view.GetAddressOf(),
                                  depth_fb.has_depth_buffer ? depth_fb.depth_stencil_view.Get() : nullptr);
 
+    // D3D11 unbinds a render target from the texture slots, so the next draw that samples it has to bind it again
+    for (int i = 0; i < SHADER_MAX_TEXTURES; i++) {
+        if (mLastResourceViews[i].Get() == mTextures[fb.texture_id].resource_view.Get()) {
+            mLastResourceViews[i].Reset();
+        }
+    }
+
     mCurrentFramebuffer = fb_id;
 
     if (noise_scale != 0.0f) {
