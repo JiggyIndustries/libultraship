@@ -3480,10 +3480,13 @@ void Interpreter::GfxDpImageRectangle(int32_t tile, int32_t w, int32_t h, int32_
 
 void Interpreter::GfxDpFillRectangle(int32_t ulx, int32_t uly, int32_t lrx, int32_t lry) {
     if (mRdp->color_image_address == mRdp->z_buf_address) {
-        // Fullscreen Z clears are redundant — already done by glClear at frame start.
+        // A fullscreen Z clear also comes mid-frame, before a pass drawn over the scene. It clears the whole depth
+        // buffer, widescreen edges included.
         bool isFullScreen = (ulx <= 0 && uly <= 0 && lrx >= (int32_t)(mNativeDimensions.width - 1) * 4 &&
                              lry >= (int32_t)(mNativeDimensions.height - 1) * 4);
         if (isFullScreen) {
+            Flush();
+            mRapi->ClearFramebuffer(false, true);
             return;
         }
 
