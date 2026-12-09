@@ -13,7 +13,7 @@ KeyboardKeyToButtonMapping::KeyboardKeyToButtonMapping(uint8_t portIndex, CONTRO
 }
 
 void KeyboardKeyToButtonMapping::UpdatePad(CONTROLLERBUTTONS_T& padButtons) {
-    if (Context::GetRawInstance()->GetControlDeck()->KeyboardGameInputBlocked()) {
+    if (Context::GetRawInstance()->GetControlDeck()->KeyboardGameInputBlocked(mPortIndex)) {
         return;
     }
 

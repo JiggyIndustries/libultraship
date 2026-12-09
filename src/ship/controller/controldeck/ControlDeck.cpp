@@ -79,22 +79,22 @@ bool ControlDeck::GamepadGameInputBlocked() {
                Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(CVAR_IMGUI_CONTROLLER_NAV, 0);
 }
 
-bool ControlDeck::KeyboardGameInputBlocked() {
+bool ControlDeck::KeyboardGameInputBlocked(uint8_t portIndex) {
     // block keyboard input when typing in imgui
     ImGuiWindow* activeIDWindow = ImGui::GetCurrentContext()->ActiveIdWindow;
-    return AllGameInputBlocked() ||
+    return !mConnectedPhysicalDeviceManager->PortUsesKeyboard(portIndex) || AllGameInputBlocked() ||
            (activeIDWindow != NULL &&
             activeIDWindow->ID != Context::GetRawInstance()->GetWindow()->GetGui()->GetMainGameWindowID()) ||
            ImGui::GetTopMostPopupModal() != NULL; // ImGui::GetIO().WantCaptureKeyboard, but ActiveId check altered
 }
 
-bool ControlDeck::MouseGameInputBlocked() {
+bool ControlDeck::MouseGameInputBlocked(uint8_t portIndex) {
     // block mouse input when user interacting with gui
     ImGuiWindow* window = ImGui::GetCurrentContext()->HoveredWindow;
     if (window == NULL) {
         return true;
     }
-    return AllGameInputBlocked() ||
+    return !mConnectedPhysicalDeviceManager->PortUsesKeyboard(portIndex) || AllGameInputBlocked() ||
            (window->ID != Context::GetRawInstance()->GetWindow()->GetGui()->GetMainGameWindowID());
 }
 

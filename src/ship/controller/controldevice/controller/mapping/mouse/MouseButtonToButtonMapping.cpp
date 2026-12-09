@@ -12,7 +12,7 @@ MouseButtonToButtonMapping::MouseButtonToButtonMapping(uint8_t portIndex, CONTRO
 }
 
 void MouseButtonToButtonMapping::UpdatePad(CONTROLLERBUTTONS_T& padButtons) {
-    if (Context::GetRawInstance()->GetControlDeck()->MouseGameInputBlocked()) {
+    if (Context::GetRawInstance()->GetControlDeck()->MouseGameInputBlocked(mPortIndex)) {
         return;
     }
 

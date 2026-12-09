@@ -84,11 +84,17 @@ class ControlDeck {
     /** @brief Returns true if any blocker has blocked gamepad game input. */
     bool GamepadGameInputBlocked();
 
-    /** @brief Returns true if any blocker has blocked keyboard game input. */
-    bool KeyboardGameInputBlocked();
+    /**
+     * @brief Returns true if any blocker has blocked keyboard game input, or the keyboard drives another port.
+     * @param portIndex Zero-based port index.
+     */
+    bool KeyboardGameInputBlocked(uint8_t portIndex);
 
-    /** @brief Returns true if any blocker has blocked mouse game input. */
-    bool MouseGameInputBlocked();
+    /**
+     * @brief Returns true if any blocker has blocked mouse game input, or the mouse drives another port.
+     * @param portIndex Zero-based port index.
+     */
+    bool MouseGameInputBlocked(uint8_t portIndex);
 
     /**
      * @brief Forwards a keyboard event to all controllers that have keyboard bindings.

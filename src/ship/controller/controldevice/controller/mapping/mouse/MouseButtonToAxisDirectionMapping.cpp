@@ -14,7 +14,7 @@ MouseButtonToAxisDirectionMapping::MouseButtonToAxisDirectionMapping(uint8_t por
 }
 
 float MouseButtonToAxisDirectionMapping::GetNormalizedAxisDirectionValue() {
-    if (Context::GetRawInstance()->GetControlDeck()->MouseGameInputBlocked()) {
+    if (Context::GetRawInstance()->GetControlDeck()->MouseGameInputBlocked(mPortIndex)) {
         return 0.0f;
     }
 

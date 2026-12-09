@@ -1,8 +1,20 @@
 #include "ship/controller/physicaldevice/ConnectedPhysicalDeviceManager.h"
+#include <algorithm>
 #include <spdlog/spdlog.h>
+#include "ship/Context.h"
+#include "ship/config/ConsoleVariable.h"
+#include "ship/utils/StringHelper.h"
+
+#define CVAR_DEVICE_PORTS CVAR_PREFIX_CONTROLLERS ".DevicePorts"
 
 namespace Ship {
+static constexpr int32_t portCount = 4;
+
 ConnectedPhysicalDeviceManager::ConnectedPhysicalDeviceManager() {
+    const int32_t keyboardPort =
+        Context::GetRawInstance()->GetConsoleVariables()->GetInteger(CVAR_DEVICE_PORTS ".Keyboard", -1);
+    mKeyboardPortChosen = keyboardPort >= 0 && keyboardPort < portCount;
+    mKeyboardPort = mKeyboardPortChosen ? keyboardPort : 0;
 }
 
 ConnectedPhysicalDeviceManager::~ConnectedPhysicalDeviceManager() {
@@ -10,35 +22,112 @@ ConnectedPhysicalDeviceManager::~ConnectedPhysicalDeviceManager() {
 
 std::unordered_map<int32_t, SDL_GameController*>
 ConnectedPhysicalDeviceManager::GetConnectedSDLGamepadsForPort(uint8_t portIndex) {
+    std::lock_guard<std::mutex> lock(mMutex);
     std::unordered_map<int32_t, SDL_GameController*> result;
 
-    for (const auto& [instanceId, gamepad] : mConnectedSDLGamepads) {
-        if (!PortIsIgnoringInstanceId(portIndex, instanceId)) {
-            result[instanceId] = gamepad;
+    for (const auto& [instanceId, gamepad] : mSDLGamepads) {
+        if (mSinglePlayer ? portIndex == 0 : gamepad.Port == portIndex) {
+            result[instanceId] = gamepad.Handle;
         }
     }
 
     return result;
 }
 
+std::unordered_map<int32_t, SDL_GameController*> ConnectedPhysicalDeviceManager::GetConnectedSDLGamepads() {
+    std::lock_guard<std::mutex> lock(mMutex);
+    std::unordered_map<int32_t, SDL_GameController*> result;
+
+    for (const auto& [instanceId, gamepad] : mSDLGamepads) {
+        result[instanceId] = gamepad.Handle;
+    }
+
+    return result;
+}
+
 std::unordered_map<int32_t, std::string> ConnectedPhysicalDeviceManager::GetConnectedSDLGamepadNames() {
-    return mConnectedSDLGamepadNames;
+    std::lock_guard<std::mutex> lock(mMutex);
+    std::unordered_map<int32_t, std::string> result;
+
+    for (const auto& [instanceId, gamepad] : mSDLGamepads) {
+        result[instanceId] = gamepad.Name;
+    }
+
+    return result;
 }
 
-std::unordered_set<int32_t> ConnectedPhysicalDeviceManager::GetIgnoredInstanceIdsForPort(uint8_t portIndex) {
-    return mIgnoredInstanceIds[portIndex];
+uint8_t ConnectedPhysicalDeviceManager::GetPortForSDLGamepad(int32_t instanceId) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    const auto gamepad = mSDLGamepads.find(instanceId);
+    return gamepad == mSDLGamepads.end() ? 0 : gamepad->second.Port;
 }
 
-bool ConnectedPhysicalDeviceManager::PortIsIgnoringInstanceId(uint8_t portIndex, int32_t instanceId) {
-    return GetIgnoredInstanceIdsForPort(portIndex).contains(instanceId);
+void ConnectedPhysicalDeviceManager::SetPortForSDLGamepad(int32_t instanceId, uint8_t portIndex) {
+    std::string configKey;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        const auto gamepad = mSDLGamepads.find(instanceId);
+        if (gamepad == mSDLGamepads.end()) {
+            return;
+        }
+        gamepad->second.Port = portIndex;
+        configKey = gamepad->second.ConfigKey;
+        PlaceKeyboard();
+    }
+
+    const std::string cvar = CVAR_DEVICE_PORTS "." + configKey;
+    Context::GetRawInstance()->GetConsoleVariables()->SetInteger(cvar.c_str(), portIndex);
+    Context::GetRawInstance()->GetConsoleVariables()->Save();
 }
 
-void ConnectedPhysicalDeviceManager::IgnoreInstanceIdForPort(uint8_t portIndex, int32_t instanceId) {
-    mIgnoredInstanceIds[portIndex].insert(instanceId);
+uint8_t ConnectedPhysicalDeviceManager::GetKeyboardPort() {
+    return mKeyboardPort;
 }
 
-void ConnectedPhysicalDeviceManager::UnignoreInstanceIdForPort(uint8_t portIndex, int32_t instanceId) {
-    mIgnoredInstanceIds[portIndex].erase(instanceId);
+void ConnectedPhysicalDeviceManager::SetKeyboardPort(uint8_t portIndex) {
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        mKeyboardPort = portIndex;
+        mKeyboardPortChosen = true;
+    }
+    Context::GetRawInstance()->GetConsoleVariables()->SetInteger(CVAR_DEVICE_PORTS ".Keyboard", portIndex);
+    Context::GetRawInstance()->GetConsoleVariables()->Save();
+}
+
+void ConnectedPhysicalDeviceManager::ResetPorts() {
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        mKeyboardPortChosen = false;
+        for (auto& [instanceId, gamepad] : mSDLGamepads) {
+            gamepad.Port = -1;
+        }
+        PlaceGamepads(mSDLGamepads);
+        PlaceKeyboard();
+    }
+    Context::GetRawInstance()->GetConsoleVariables()->ClearBlock(CVAR_DEVICE_PORTS);
+    Context::GetRawInstance()->GetConsoleVariables()->Save();
+}
+
+bool ConnectedPhysicalDeviceManager::PortUsesKeyboard(uint8_t portIndex) {
+    return mSinglePlayer ? portIndex == 0 : portIndex == mKeyboardPort;
+}
+
+bool ConnectedPhysicalDeviceManager::PortHasDevice(uint8_t portIndex) {
+    if (portIndex == mKeyboardPort) {
+        return true;
+    }
+
+    std::lock_guard<std::mutex> lock(mMutex);
+    return std::any_of(mSDLGamepads.begin(), mSDLGamepads.end(),
+                       [portIndex](const auto& gamepad) { return gamepad.second.Port == portIndex; });
+}
+
+bool ConnectedPhysicalDeviceManager::IsSinglePlayer() {
+    return mSinglePlayer;
+}
+
+void ConnectedPhysicalDeviceManager::SetSinglePlayer(bool singlePlayer) {
+    mSinglePlayer = singlePlayer;
 }
 
 void ConnectedPhysicalDeviceManager::HandlePhysicalDeviceConnect(int32_t sdlDeviceIndex) {
@@ -49,10 +138,36 @@ void ConnectedPhysicalDeviceManager::HandlePhysicalDeviceDisconnect(int32_t sdlJ
     RefreshConnectedSDLGamepads();
 }
 
+int32_t ConnectedPhysicalDeviceManager::FirstFreePort(const SDLGamepads& gamepads) {
+    for (int32_t port = 0; port < portCount; port++) {
+        if ((!mKeyboardPortChosen || port != mKeyboardPort) &&
+            std::none_of(gamepads.begin(), gamepads.end(),
+                         [port](const auto& gamepad) { return gamepad.second.Port == port; })) {
+            return port;
+        }
+    }
+
+    return 0;
+}
+
+void ConnectedPhysicalDeviceManager::PlaceGamepads(SDLGamepads& gamepads) {
+    for (auto& [instanceId, gamepad] : gamepads) {
+        if (gamepad.Port < 0) {
+            gamepad.Port = FirstFreePort(gamepads);
+        }
+    }
+}
+
+void ConnectedPhysicalDeviceManager::PlaceKeyboard() {
+    if (!mKeyboardPortChosen) {
+        mKeyboardPort = FirstFreePort(mSDLGamepads);
+    }
+}
+
 void ConnectedPhysicalDeviceManager::RefreshConnectedSDLGamepads() {
-    mConnectedSDLGamepads.clear();
-    mConnectedSDLGamepadNames.clear();
     static SDL_JoystickGUID sZeroGuid;
+    SDLGamepads gamepads;
+    std::unordered_map<std::string, int32_t> guidCounts;
 
     for (int32_t i = 0; i < SDL_NumJoysticks(); i++) {
 
@@ -97,12 +212,28 @@ void ConnectedPhysicalDeviceManager::RefreshConnectedSDLGamepads() {
             gamepadName = name;
         }
 
-        mConnectedSDLGamepads[instanceId] = gamepad;
-        mConnectedSDLGamepadNames[instanceId] = gamepadName;
+        const int32_t guidCount = ++guidCounts[deviceGuidCStr];
+        std::string configKey =
+            guidCount == 1 ? deviceGuidCStr : StringHelper::Sprintf("%s_%d", deviceGuidCStr, guidCount);
+        gamepads[instanceId] = { gamepad, gamepadName, configKey, -1 };
+    }
 
-        for (uint8_t port = 1; port < 4; port++) {
-            mIgnoredInstanceIds[port].insert(instanceId);
+    std::lock_guard<std::mutex> lock(mMutex);
+    for (auto& [instanceId, gamepad] : gamepads) {
+        const auto known = mSDLGamepads.find(instanceId);
+        if (known != mSDLGamepads.end()) {
+            gamepad.Port = known->second.Port;
+            continue;
+        }
+
+        const std::string cvar = CVAR_DEVICE_PORTS "." + gamepad.ConfigKey;
+        const int32_t savedPort = Context::GetRawInstance()->GetConsoleVariables()->GetInteger(cvar.c_str(), -1);
+        if (savedPort >= 0 && savedPort < portCount) {
+            gamepad.Port = savedPort;
         }
     }
+    PlaceGamepads(gamepads);
+    mSDLGamepads = std::move(gamepads);
+    PlaceKeyboard();
 }
 } // namespace Ship

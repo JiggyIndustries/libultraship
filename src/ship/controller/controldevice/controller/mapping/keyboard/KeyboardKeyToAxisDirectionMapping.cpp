@@ -14,7 +14,7 @@ KeyboardKeyToAxisDirectionMapping::KeyboardKeyToAxisDirectionMapping(uint8_t por
 }
 
 float KeyboardKeyToAxisDirectionMapping::GetNormalizedAxisDirectionValue() {
-    if (Context::GetRawInstance()->GetControlDeck()->KeyboardGameInputBlocked()) {
+    if (Context::GetRawInstance()->GetControlDeck()->KeyboardGameInputBlocked(mPortIndex)) {
         return 0.0f;
     }
 

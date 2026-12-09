@@ -1182,6 +1182,18 @@ void InputEditorWindow::DrawGyroSection(uint8_t port) {
 }
 
 void InputEditorWindow::DrawDeviceToggles(uint8_t portIndex) {
+    auto connectedDeviceManager =
+        Ship::Context::GetRawInstance()->GetControlDeck()->GetConnectedPhysicalDeviceManager();
+
+    // A device is on one port at a time, so checking it on another port's tab is how it moves.
+    bool keyboardOnPort = connectedDeviceManager->GetKeyboardPort() == portIndex;
+    ImGui::BeginDisabled(keyboardOnPort);
+    if (ImGui::Checkbox("###keyboard", &keyboardOnPort)) {
+        connectedDeviceManager->SetKeyboardPort(portIndex);
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+
     ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
 
     auto keyboardButtonColor = ImGui::GetStyleColorVec4(ImGuiCol_Button);
@@ -1193,6 +1205,7 @@ void InputEditorWindow::DrawDeviceToggles(uint8_t portIndex) {
     ImGui::Button(StringHelper::Sprintf("%s Keyboard", ICON_FA_KEYBOARD_O).c_str());
     ImGui::PopStyleColor();
     ImGui::PopStyleColor();
+    ImGui::SameLine();
 
     auto mouseButtonColor = ImGui::GetStyleColorVec4(ImGuiCol_Button);
     auto mouseButtonHoveredColor = ImGui::GetStyleColorVec4(ImGuiCol_ButtonHovered);
@@ -1205,8 +1218,6 @@ void InputEditorWindow::DrawDeviceToggles(uint8_t portIndex) {
 
     ImGui::PopItemFlag();
 
-    auto connectedDeviceManager =
-        Ship::Context::GetRawInstance()->GetControlDeck()->GetConnectedPhysicalDeviceManager();
     for (const auto& [instanceId, name] : connectedDeviceManager->GetConnectedSDLGamepadNames()) {
         ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
         auto buttonColor = ImGui::GetStyleColorVec4(ImGuiCol_Button);
@@ -1214,15 +1225,13 @@ void InputEditorWindow::DrawDeviceToggles(uint8_t portIndex) {
         GetButtonColorsForPhysicalDeviceType(Ship::PhysicalDeviceType::SDLGamepad, buttonColor, buttonHoveredColor);
         ImGui::PushStyleColor(ImGuiCol_Button, buttonColor);
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, buttonHoveredColor);
-        auto notIgnored = !connectedDeviceManager->PortIsIgnoringInstanceId(portIndex, instanceId);
+        bool onPort = connectedDeviceManager->GetPortForSDLGamepad(instanceId) == portIndex;
         ImGui::PopItemFlag();
-        if (ImGui::Checkbox(StringHelper::Sprintf("###instanceId_%d", instanceId).c_str(), &notIgnored)) {
-            if (notIgnored) {
-                connectedDeviceManager->UnignoreInstanceIdForPort(portIndex, instanceId);
-            } else {
-                connectedDeviceManager->IgnoreInstanceIdForPort(portIndex, instanceId);
-            }
-        };
+        ImGui::BeginDisabled(onPort);
+        if (ImGui::Checkbox(StringHelper::Sprintf("###instanceId_%d", instanceId).c_str(), &onPort)) {
+            connectedDeviceManager->SetPortForSDLGamepad(instanceId, portIndex);
+        }
+        ImGui::EndDisabled();
         ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
         ImGui::SameLine();
         ImGui::Button(StringHelper::Sprintf("%s %s (SDL)", ICON_FA_GAMEPAD, name.c_str()).c_str());
