@@ -46,16 +46,18 @@ GfxClipParameters GfxRenderingAPIOGL::GetClipParameters() {
 }
 
 static void VertexArraySetAttribs(ShaderProgram* prg) {
-    size_t numFloats = prg->numFloats;
+    const GLsizei stride = prg->numFloats * sizeof(float);
     size_t pos = 0;
 
     for (int i = 0; i < prg->numAttribs; i++) {
+        const bool color = prg->attribIsColor[i];
         if (prg->attribLocations[i] >= 0) {
             glEnableVertexAttribArray(prg->attribLocations[i]);
-            glVertexAttribPointer(prg->attribLocations[i], prg->attribSizes[i], GL_FLOAT, GL_FALSE,
-                                  numFloats * sizeof(float), (void*)(pos * sizeof(float)));
+            glVertexAttribPointer(prg->attribLocations[i], color ? 4 : prg->attribSizes[i],
+                                  color ? GL_UNSIGNED_BYTE : GL_FLOAT, color ? GL_TRUE : GL_FALSE, stride,
+                                  (void*)(pos * sizeof(float)));
         }
-        pos += prg->attribSizes[i];
+        pos += color ? 1 : prg->attribSizes[i];
     }
 }
 
@@ -376,15 +378,12 @@ std::string GfxRenderingAPIOGL::BuildFsShader(const CCFeatures& cc_features) {
     return result;
 }
 
-static size_t numFloats = 0;
-
+// CreateAndLoadNewShader counts the floats, since a color is one and not four. Custom templates still call this.
 static prism::ContextTypes* UpdateFloats(prism::ContextTypes* _, prism::ContextTypes* num) {
-    numFloats += std::get<int>(*num);
     return nullptr;
 }
 
 static std::string BuildVsShader(const CCFeatures& cc_features) {
-    numFloats = 4;
     prism::Processor processor;
     prism::ContextItems mContext = { { "VERTEX_SHADER", true },
                                      { "o_textures", M_ARRAY(cc_features.usedTextures, bool, 2) },
@@ -522,12 +521,14 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
     if (cc_features.opt_fog) {
         prg->attribLocations[cnt] = glGetAttribLocation(shader_program, "aFog");
         prg->attribSizes[cnt] = 4;
+        prg->attribIsColor[cnt] = true;
         ++cnt;
     }
 
     if (cc_features.opt_grayscale) {
         prg->attribLocations[cnt] = glGetAttribLocation(shader_program, "aGrayscaleColor");
         prg->attribSizes[cnt] = 4;
+        prg->attribIsColor[cnt] = true;
         ++cnt;
     }
 
@@ -536,6 +537,7 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
         snprintf(name, sizeof(name), "aInput%d", i + 1);
         prg->attribLocations[cnt] = glGetAttribLocation(shader_program, name);
         prg->attribSizes[cnt] = cc_features.opt_alpha ? 4 : 3;
+        prg->attribIsColor[cnt] = true;
         ++cnt;
     }
 
@@ -547,7 +549,10 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
     prg->usedTextures[3] = cc_features.used_masks[1];
     prg->usedTextures[4] = cc_features.used_blend[0];
     prg->usedTextures[5] = cc_features.used_blend[1];
-    prg->numFloats = numFloats;
+    prg->numFloats = 0;
+    for (size_t i = 0; i < cnt; i++) {
+        prg->numFloats += prg->attribIsColor[i] ? 1 : prg->attribSizes[i];
+    }
     prg->numAttribs = cnt;
 
     prg->frameCountLocation = glGetUniformLocation(shader_program, "frame_count");

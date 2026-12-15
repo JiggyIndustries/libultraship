@@ -158,31 +158,10 @@ prism::ContextTypes* p_append_formula(prism::ContextTypes* _, prism::ContextType
 }
 
 static int vertex_index;
-static size_t raw_numFloats = 0;
-static MTL::VertexDescriptor* vertex_descriptor;
 
+// Templates call this after each attribute. LayOutVertex has their sizes, since a color is one float and not four.
 prism::ContextTypes* update_raw_floats(prism::ContextTypes* _, prism::ContextTypes* num) {
-    MTL::VertexFormat format;
-    int size = std::get<int>(*num);
-    switch (size) {
-        case 4:
-            format = MTL::VertexFormatFloat4;
-            break;
-        case 3:
-            format = MTL::VertexFormatFloat3;
-            break;
-        case 2:
-            format = MTL::VertexFormatFloat2;
-            break;
-        case 1:
-            format = MTL::VertexFormatFloat;
-            break;
-    }
-    vertex_descriptor->attributes()->object(vertex_index)->setFormat(format);
-    vertex_descriptor->attributes()->object(vertex_index)->setBufferIndex(0);
-    vertex_descriptor->attributes()->object(vertex_index++)->setOffset(raw_numFloats * sizeof(float));
-    raw_numFloats += size;
-
+    vertex_index++;
     return nullptr;
 }
 
@@ -204,14 +183,47 @@ std::optional<std::string> metal_include_fs(const std::string& path) {
     return *inc;
 }
 
+// The order UpdateDrawSetup writes and default.shader.metal declares.
+static MTL::VertexDescriptor* LayOutVertex(const CCFeatures& cc_features, size_t& numFloats) {
+    MTL::VertexDescriptor* descriptor = MTL::VertexDescriptor::vertexDescriptor();
+    int index = 0;
+    numFloats = 0;
+    const auto add = [&](MTL::VertexFormat format, size_t floats) {
+        MTL::VertexAttributeDescriptor* attribute = descriptor->attributes()->object(index++);
+        attribute->setFormat(format);
+        attribute->setBufferIndex(0);
+        attribute->setOffset(numFloats * sizeof(float));
+        numFloats += floats;
+    };
+    add(MTL::VertexFormatFloat4, 4);
+    for (int i = 0; i < 2; i++) {
+        if (cc_features.usedTextures[i]) {
+            if (cc_features.layered[i]) {
+                add(MTL::VertexFormatFloat3, 3);
+            } else {
+                add(MTL::VertexFormatFloat2, 2);
+            }
+            for (int j = 0; j < 2; j++) {
+                if (cc_features.clamp[i][j]) {
+                    add(MTL::VertexFormatFloat, 1);
+                }
+            }
+        }
+    }
+    const int numColors = cc_features.opt_fog + cc_features.opt_grayscale + cc_features.numInputs;
+    for (int i = 0; i < numColors; i++) {
+        add(MTL::VertexFormatUChar4Normalized, 1);
+    }
+    descriptor->layouts()->object(0)->setStride(numFloats * sizeof(float));
+    descriptor->layouts()->object(0)->setStepFunction(MTL::VertexStepFunctionPerVertex);
+    return descriptor;
+}
+
 // MARK: - Public Methods
 
 MTL::VertexDescriptor* gfx_metal_build_shader(std::string& result, size_t& numFloats, const CCFeatures& cc_features,
                                               bool three_point_filtering) {
-
-    vertex_descriptor = MTL::VertexDescriptor::vertexDescriptor();
     vertex_index = 0;
-    raw_numFloats = 0;
 
     prism::Processor processor;
     prism::ContextItems context = {
@@ -286,10 +298,7 @@ MTL::VertexDescriptor* gfx_metal_build_shader(std::string& result, size_t& numFl
     // SPDLOG_INFO("=========== METAL SHADER ============");
     // SPDLOG_INFO(result);
     // SPDLOG_INFO("====================================");
-    vertex_descriptor->layouts()->object(0)->setStride(raw_numFloats * sizeof(float));
-    vertex_descriptor->layouts()->object(0)->setStepFunction(MTL::VertexStepFunctionPerVertex);
-    numFloats = raw_numFloats;
-    return vertex_descriptor;
+    return LayOutVertex(cc_features, numFloats);
 }
 
 #endif

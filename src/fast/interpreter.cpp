@@ -116,7 +116,7 @@ constexpr size_t MAX_TRI_BUFFER = 256;
 Interpreter::Interpreter() {
     mRsp = new RSP();
     mRdp = new RDP();
-    mBufVbo = new float[MAX_TRI_BUFFER * (32 * 3)];
+    mBufVbo = new float[MAX_TRI_BUFFER * (32 * 3) + 4]; // EmitTriangle copies in fours
 }
 
 Interpreter::~Interpreter() {
@@ -2537,28 +2537,16 @@ void Interpreter::UpdateDrawSetup(bool is_rect) {
 
     mRapi->ShaderGetInfo(prg, &numInputs, usedTextures);
 
-    static const auto unit = [] {
-        std::array<float, 256> table;
-        for (int c = 0; c < 256; c++) {
-            table[c] = c / 255.0f;
-        }
-        return table;
-    }();
     DrawSetup& d = mDraw;
     d.is_rect = is_rect;
     d.clip = mRapi->GetClipParameters();
-    d.unit = unit.data();
     d.numUvs = d.numShades = 0;
+    d.wraps = false;
     uint8_t at = 4;
-    const auto constant = [&](const RGBA& c) {
-        d.vertex[at++] = unit[c.r];
-        d.vertex[at++] = unit[c.g];
-        d.vertex[at++] = unit[c.b];
-    };
-    const auto shade = [&](ShadeSource source, bool alpha) {
-        d.shades[d.numShades++] = { at, source, alpha };
-        at += alpha ? 1 : 3;
-    };
+    // A color is the four bytes of one float. Its rgb and alpha can come from different places.
+    const auto constantRgb = [&](const RGBA& c) { memcpy(&d.vertex[at], &c, 3); };
+    const auto constantAlpha = [&](uint8_t a) { reinterpret_cast<uint8_t*>(&d.vertex[at])[3] = a; };
+    const auto shade = [&](ShadeSource source, bool alpha) { d.shades[d.numShades++] = { at, source, alpha }; };
     // A slot nothing was loaded to has no size. Its coordinates have to stay finite.
     const auto axis = [&](int shift, uint16_t origin, uint32_t fbTile, uint8_t fbTileWrap, uint32_t size) {
         VertexAxis a{};
@@ -2584,6 +2572,7 @@ void Interpreter::UpdateDrawSetup(bool is_rect) {
         uv.at = at;
         uv.u = axis(tile.shifts, tile.uls, fbTileX[t], fbTileWrapS[t], tex_width[t]);
         uv.v = axis(tile.shiftt, tile.ult, fbTileY[t], fbTileWrapT[t], tex_height[t]);
+        d.wraps |= uv.u.period != 0.0f || uv.v.period != 0.0f;
         if (fbTileGameDepth[t]) {
             // The game framebuffer's fit: the screen's width is fitted to the window's aspect ratio
             const float fit = mGameAspectRatio / ((float)mCurDimensions.width / (float)mCurDimensions.height);
@@ -2606,17 +2595,19 @@ void Interpreter::UpdateDrawSetup(bool is_rect) {
     if (use_fog) {
         if (use_blend_color) {
             // Shroud/blend mode: blend toward blend_color using fog alpha as factor
-            constant(mRdp->blend_color);
-            d.vertex[at++] = unit[mRdp->fog_color.a];
+            constantRgb(mRdp->blend_color);
+            constantAlpha(mRdp->fog_color.a);
         } else {
-            constant(mRdp->fog_color);
+            constantRgb(mRdp->fog_color);
             shade(ShadeSource::Vertex, true); // fog factor (not alpha)
         }
+        at++;
     }
 
     if (use_grayscale) {
-        constant(mRdp->grayscale_color);
-        d.vertex[at++] = unit[mRdp->grayscale_color.a]; // lerp interpolation factor (not alpha)
+        constantRgb(mRdp->grayscale_color);
+        constantAlpha(mRdp->grayscale_color.a); // lerp interpolation factor (not alpha)
+        at++;
     }
 
     for (int j = 0; j < numInputs; j++) {
@@ -2670,15 +2661,16 @@ void Interpreter::UpdateDrawSetup(bool is_rect) {
             if (shaded && alpha && use_fog && !use_blend_color) {
                 // Shade alpha is 100% for standard fog, blend color mode preserves
                 // it since fog alpha is the blend factor
-                d.vertex[at++] = 1.0f;
+                constantAlpha(255);
             } else if (shaded || lod) {
                 shade(lod ? ShadeSource::Lod : ShadeSource::Vertex, alpha);
             } else if (alpha) {
-                d.vertex[at++] = unit[color.a];
+                constantAlpha(color.a);
             } else {
-                constant(color);
+                constantRgb(color);
             }
         }
+        at++;
     }
     d.numFloats = at;
 }
@@ -2691,15 +2683,20 @@ void Interpreter::EmitTriangle(LoadedVertex* const v_arr[3]) {
     const auto wrap = [](const VertexAxis& a, float lowest) {
         return a.period == 0.0f ? 0.0f : floorf((lowest * a.texels - a.origin) / a.period) * a.period * a.perTexel;
     };
-    for (int t = 0; t < d.numUvs; t++) {
-        wrapU[t] = wrap(d.uvs[t].u, std::min({ v_arr[0]->u, v_arr[1]->u, v_arr[2]->u }));
-        wrapV[t] = wrap(d.uvs[t].v, std::min({ v_arr[0]->v, v_arr[1]->v, v_arr[2]->v }));
+    if (d.wraps) {
+        for (int t = 0; t < d.numUvs; t++) {
+            wrapU[t] = wrap(d.uvs[t].u, std::min({ v_arr[0]->u, v_arr[1]->u, v_arr[2]->u }));
+            wrapV[t] = wrap(d.uvs[t].v, std::min({ v_arr[0]->v, v_arr[1]->v, v_arr[2]->v }));
+        }
     }
 
     float* out = mBufVbo + mBufVboLen;
     for (int i = 0; i < 3; i++, out += d.numFloats) {
         const LoadedVertex& v = *v_arr[i];
-        memcpy(out + 4, d.vertex + 4, (d.numFloats - 4) * sizeof(float));
+        // In fours, which can run past this vertex into the next one or the buffer's spare end
+        for (int k = 4; k < d.numFloats; k += 4) {
+            memcpy(out + k, d.vertex + k, 4 * sizeof(float));
+        }
         out[0] = v.x;
         out[1] = d.clip.invertY ? -v.y : v.y;
         out[2] = d.clip.z_is_from_0_to_1 ? (v.z + v.w) / 2.0f : v.z;
@@ -2717,13 +2714,11 @@ void Interpreter::EmitTriangle(LoadedVertex* const v_arr[3]) {
                 const float distance_frac = std::clamp((v_arr[0]->w - 3000.0f) / 3000.0f, 0.0f, 1.0f);
                 color.r = color.g = color.b = color.a = distance_frac * 255.0f;
             }
-            float* to = out + shade.at;
+            uint8_t* to = reinterpret_cast<uint8_t*>(out + shade.at);
             if (shade.alpha) {
-                to[0] = d.unit[color.a];
+                to[3] = color.a;
             } else {
-                to[0] = d.unit[color.r];
-                to[1] = d.unit[color.g];
-                to[2] = d.unit[color.b];
+                memcpy(to, &color, 3);
             }
         }
     }

@@ -33,6 +33,7 @@ struct ShaderProgram {
     uint8_t numFloats;
     GLint attribLocations[16];
     uint8_t attribSizes[16];
+    bool attribIsColor[16];
     uint8_t numAttribs;
     GLint frameCountLocation;
     GLint noiseScaleLocation;

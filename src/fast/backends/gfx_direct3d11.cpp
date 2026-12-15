@@ -398,10 +398,10 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
     gfx_cc_get_features(shader_id0, shader_id1, &cc_features);
 
     char* buf;
-    size_t len, numFloats;
+    size_t len;
 
-    auto shader = gfx_direct3d_common_build_shader(numFloats, cc_features, false,
-                                                   mCurrentFilterMode == FILTER_THREE_POINT, mSrgbMode);
+    auto shader =
+        gfx_direct3d_common_build_shader(cc_features, false, mCurrentFilterMode == FILTER_THREE_POINT, mSrgbMode);
 
     buf = shader.data();
     len = shader.size();
@@ -478,52 +478,39 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
 
     D3D11_INPUT_ELEMENT_DESC ied[16];
     uint8_t ied_index = 0;
-    ied[ied_index++] = {
-        "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0
+    size_t numFloats = 0;
+    const auto element = [&](const char* semantic, UINT index, DXGI_FORMAT format, size_t floats) {
+        ied[ied_index++] = { semantic, index, format, 0, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0 };
+        numFloats += floats;
     };
+    // A color is four bytes, whether the shader reads its alpha or not
+    const auto color = [&](const char* semantic, UINT index) {
+        element(semantic, index, DXGI_FORMAT_R8G8B8A8_UNORM, 1);
+    };
+    element("POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 4);
     for (UINT i = 0; i < 2; i++) {
         if (cc_features.usedTextures[i]) {
-            DXGI_FORMAT format = cc_features.layered[i] ? DXGI_FORMAT_R32G32B32_FLOAT : DXGI_FORMAT_R32G32_FLOAT;
-            ied[ied_index++] = {
-                "TEXCOORD", i, format, 0, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0
-            };
+            if (cc_features.layered[i]) {
+                element("TEXCOORD", i, DXGI_FORMAT_R32G32B32_FLOAT, 3);
+            } else {
+                element("TEXCOORD", i, DXGI_FORMAT_R32G32_FLOAT, 2);
+            }
             if (cc_features.clamp[i][0]) {
-                ied[ied_index++] = { "TEXCLAMPS",
-                                     i,
-                                     DXGI_FORMAT_R32_FLOAT,
-                                     0,
-                                     D3D11_APPEND_ALIGNED_ELEMENT,
-                                     D3D11_INPUT_PER_VERTEX_DATA,
-                                     0 };
+                element("TEXCLAMPS", i, DXGI_FORMAT_R32_FLOAT, 1);
             }
             if (cc_features.clamp[i][1]) {
-                ied[ied_index++] = { "TEXCLAMPT",
-                                     i,
-                                     DXGI_FORMAT_R32_FLOAT,
-                                     0,
-                                     D3D11_APPEND_ALIGNED_ELEMENT,
-                                     D3D11_INPUT_PER_VERTEX_DATA,
-                                     0 };
+                element("TEXCLAMPT", i, DXGI_FORMAT_R32_FLOAT, 1);
             }
         }
     }
     if (cc_features.opt_fog) {
-        ied[ied_index++] = {
-            "FOG", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0
-        };
+        color("FOG", 0);
     }
     if (cc_features.opt_grayscale) {
-        ied[ied_index++] = { "GRAYSCALE",
-                             0,
-                             DXGI_FORMAT_R32G32B32A32_FLOAT,
-                             0,
-                             D3D11_APPEND_ALIGNED_ELEMENT,
-                             D3D11_INPUT_PER_VERTEX_DATA,
-                             0 };
+        color("GRAYSCALE", 0);
     }
     for (unsigned int i = 0; i < cc_features.numInputs; i++) {
-        DXGI_FORMAT format = cc_features.opt_alpha ? DXGI_FORMAT_R32G32B32A32_FLOAT : DXGI_FORMAT_R32G32B32_FLOAT;
-        ied[ied_index++] = { "INPUT", i, format, 0, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0 };
+        color("INPUT", i);
     }
 
     ThrowIfFailed(mDevice->CreateInputLayout(ied, ied_index, vs->GetBufferPointer(), vs->GetBufferSize(),
@@ -1558,10 +1545,8 @@ prism::ContextTypes* prism_append_formula(prism::ContextTypes* _, prism::Context
     return new prism::ContextTypes{ out };
 }
 
-static size_t raw_numFloats = 0;
-
+// CreateAndLoadNewShader counts the floats, since a color is one and not four. Custom templates still call this.
 prism::ContextTypes* update_raw_floats(prism::ContextTypes* _, prism::ContextTypes* num) {
-    raw_numFloats += std::get<int>(*num);
     return nullptr;
 }
 
@@ -1580,10 +1565,8 @@ std::optional<std::string> dx_include_fs(const std::string& path) {
     return *inc;
 }
 
-std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures& cc_features,
-                                             bool include_root_signature, bool three_point_filtering, bool use_srgb) {
-    raw_numFloats = 4;
-
+std::string gfx_direct3d_common_build_shader(const CCFeatures& cc_features, bool include_root_signature,
+                                             bool three_point_filtering, bool use_srgb) {
     prism::Processor processor;
     prism::ContextItems mContext = {
         { "SHADER_0", SHADER_0 },
@@ -1654,7 +1637,6 @@ std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures
     processor.load(*shader);
     processor.bind_include_loader(dx_include_fs);
     auto result = processor.process();
-    numFloats = raw_numFloats;
     // SPDLOG_INFO("=========== DX11 SHADER ============");
     // SPDLOG_INFO(result);
     // SPDLOG_INFO("====================================");

@@ -418,12 +418,12 @@ struct VertexShade {
 // What UpdateDrawSetup works out for EmitTriangle. vertex has the floats every triangle shares.
 struct DrawSetup {
     bool is_rect;
+    bool wraps;
     GfxClipParameters clip;
     uint8_t numFloats, numUvs, numShades;
     VertexUv uvs[2];
     VertexShade shades[16];
     float vertex[40];
-    const float* unit; // a byte as 0 to 1
 };
 
 struct FBInfo {

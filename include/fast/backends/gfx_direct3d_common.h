@@ -232,8 +232,8 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     uint32_t mReadbackStagingH = 0;
 };
 
-std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures& cc_features,
-                                             bool include_root_signature, bool three_point_filtering, bool use_srgb);
+std::string gfx_direct3d_common_build_shader(const CCFeatures& cc_features, bool include_root_signature,
+                                             bool three_point_filtering, bool use_srgb);
 } // namespace Fast
 #endif
 #endif
