@@ -522,13 +522,19 @@ bool Interpreter::TextureCacheLookup(int i, const TextureCacheKey& key) {
     TextureCacheNode** n = &mRenderingState.mTextures[i];
 
     if (it != mTextureCache.map.end()) {
-        mRapi->SelectTexture(i, it->second.texture_id);
-        *n = &*it;
+        if (*n != &*it || mTextureUnitStale[i]) {
+            Flush();
+            mRapi->SelectTexture(i, it->second.texture_id);
+            *n = &*it;
+            mTextureUnitStale[i] = false;
+        }
         mTextureCache.lru.splice(mTextureCache.lru.end(), mTextureCache.lru,
                                  it->second.lru_location); // move to back
         return true;
     }
 
+    Flush();
+    mTextureUnitStale[i] = false;
     if (mTextureCache.map.size() >= TEXTURE_CACHE_MAX_SIZE) {
         // Remove the texture that was least recently used
         it = mTextureCache.lru.front().it;
@@ -1572,6 +1578,7 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
         if (fbIt != mFbTextures.end()) {
             Flush();
             mRapi->SelectTextureFb(FrameBufferToSample(fbIt->second));
+            mTextureUnitStale[0] = true;
             mRdp->textures_changed[i] = false;
             return;
         }
@@ -1579,6 +1586,7 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
         if (mRdp->loaded_texture[tmemIdex].fb_tile) {
             Flush();
             mRapi->SelectTextureFb(FrameBufferToSample(mRdp->loaded_texture[tmemIdex].fb_id));
+            mTextureUnitStale[0] = true;
             mRdp->textures_changed[i] = false;
             return;
         }
@@ -2296,7 +2304,9 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
                 mRdp->textures_changed[0] = true;
             }
             if (mRdp->textures_changed[i]) {
-                Flush();
+                if (mRdp->loaded_texture[i].masked || mRdp->loaded_texture[i].blended) {
+                    Flush();
+                }
                 mCurrentMipExtraLevels = i == 0 ? mipExtraLevels : 0;
                 ImportTexture(i, tile, false);
                 mCurrentMipExtraLevels = 0;
@@ -4729,6 +4739,7 @@ bool gfx_set_timg_fb_handler_custom(F3DGfx** cmd0) {
 
     gfx->Flush();
     gfx->mRapi->SelectTextureFb((uint32_t)cmd->words.w1);
+    gfx->mTextureUnitStale[0] = true;
     gfx->mTextureFbSelected = true;
     gfx->mRdp->textures_changed[0] = false;
     gfx->mRdp->textures_changed[1] = false;
@@ -5667,6 +5678,7 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
     mRdp->viewport_or_scissor_changed = true;
     mRenderingState.viewport = {};
     mRenderingState.scissor = {};
+    std::fill(std::begin(mTextureUnitStale), std::end(mTextureUnitStale), true);
 
     auto dbg = mGfxDebugger;
     g_exec_stack.start((F3DGfx*)commands);
