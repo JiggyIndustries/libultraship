@@ -42,6 +42,11 @@ struct ShaderProgram {
     GLint texture_width_location;
     GLint texture_height_location;
     GLint texture_filtering_location;
+    struct {
+        bool known;
+        float primDepth, alphaThreshold, lodParams[4], lodMax;
+        GLint filtering[2], width[2], height[2];
+    } sent; // by SetPerDrawUniforms
 };
 
 struct FramebufferOGL {

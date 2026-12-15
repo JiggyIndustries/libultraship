@@ -62,22 +62,47 @@ void GfxRenderingAPIOGL::SetUniforms(ShaderProgram* prg) const {
 }
 
 void GfxRenderingAPIOGL::SetPerDrawUniforms() {
-    glUniform1f(mCurrentShaderProgram->prim_depth_location, mCurrentPrimDepth);
-    glUniform1f(mCurrentShaderProgram->alpha_threshold_location, mCurrentAlphaThreshold);
-    if (mCurrentShaderProgram->lod_params_location >= 0) {
-        glUniform4fv(mCurrentShaderProgram->lod_params_location, 1, mCurrentLodParams);
-        glUniform1f(mCurrentShaderProgram->lod_max_location, mCurrentMaxLod);
+    ShaderProgram* prg = mCurrentShaderProgram;
+    auto& sent = prg->sent;
+    const bool all = !sent.known;
+    sent.known = true;
+    const auto differs = [all](auto& was, const auto& now) {
+        if (!all && memcmp(&was, &now, sizeof(was)) == 0) {
+            return false;
+        }
+        memcpy(&was, &now, sizeof(was));
+        return true;
+    };
+    if (differs(sent.primDepth, mCurrentPrimDepth)) {
+        glUniform1f(prg->prim_depth_location, mCurrentPrimDepth);
+    }
+    if (differs(sent.alphaThreshold, mCurrentAlphaThreshold)) {
+        glUniform1f(prg->alpha_threshold_location, mCurrentAlphaThreshold);
+    }
+    if (prg->lod_params_location >= 0) {
+        if (differs(sent.lodParams, mCurrentLodParams)) {
+            glUniform4fv(prg->lod_params_location, 1, mCurrentLodParams);
+        }
+        if (differs(sent.lodMax, mCurrentMaxLod)) {
+            glUniform1f(prg->lod_max_location, mCurrentMaxLod);
+        }
     }
 
-    if (mCurrentShaderProgram->usedTextures[0] || mCurrentShaderProgram->usedTextures[1]) {
-        GLint filtering[2] = { textures[mCurrentTextureIds[0]].filtering, textures[mCurrentTextureIds[1]].filtering };
-        glUniform1iv(mCurrentShaderProgram->texture_filtering_location, 2, filtering);
-
-        GLint width[2] = { textures[mCurrentTextureIds[0]].width, textures[mCurrentTextureIds[1]].width };
-        glUniform1iv(mCurrentShaderProgram->texture_width_location, 2, width);
-
-        GLint height[2] = { textures[mCurrentTextureIds[0]].height, textures[mCurrentTextureIds[1]].height };
-        glUniform1iv(mCurrentShaderProgram->texture_height_location, 2, height);
+    if (prg->usedTextures[0] || prg->usedTextures[1]) {
+        const TextureInfo& tex0 = textures[mCurrentTextureIds[0]];
+        const TextureInfo& tex1 = textures[mCurrentTextureIds[1]];
+        const GLint filtering[2] = { tex0.filtering, tex1.filtering };
+        if (differs(sent.filtering, filtering)) {
+            glUniform1iv(prg->texture_filtering_location, 2, filtering);
+        }
+        const GLint width[2] = { tex0.width, tex1.width };
+        if (differs(sent.width, width)) {
+            glUniform1iv(prg->texture_width_location, 2, width);
+        }
+        const GLint height[2] = { tex0.height, tex1.height };
+        if (differs(sent.height, height)) {
+            glUniform1iv(prg->texture_height_location, 2, height);
+        }
     }
 }
 
