@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 
+#include <algorithm>
 #include <map>
 #include <unordered_map>
 
@@ -294,6 +295,7 @@ std::string GfxRenderingAPIOGL::BuildFsShader(const CCFeatures& cc_features) {
         { "o_masks", M_ARRAY(cc_features.used_masks, bool, 2) },
         { "o_blend", M_ARRAY(cc_features.used_blend, bool, 2) },
         { "o_clamp", M_ARRAY(cc_features.clamp, bool, 2, 2) },
+        { "o_layered", M_ARRAY(cc_features.layered, bool, 2) },
         { "o_inputs", cc_features.numInputs },
         { "o_do_mix", M_ARRAY(cc_features.do_mix, bool, 2, 2) },
         { "o_do_single", M_ARRAY(cc_features.do_single, bool, 2, 2) },
@@ -387,6 +389,7 @@ static std::string BuildVsShader(const CCFeatures& cc_features) {
     prism::ContextItems mContext = { { "VERTEX_SHADER", true },
                                      { "o_textures", M_ARRAY(cc_features.usedTextures, bool, 2) },
                                      { "o_clamp", M_ARRAY(cc_features.clamp, bool, 2, 2) },
+                                     { "o_layered", M_ARRAY(cc_features.layered, bool, 2) },
                                      { "o_fog", cc_features.opt_fog },
                                      { "o_grayscale", cc_features.opt_grayscale },
                                      { "o_alpha", cc_features.opt_alpha },
@@ -502,7 +505,7 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
             char name[32];
             snprintf(name, sizeof(name), "aTexCoord%d", i);
             prg->attribLocations[cnt] = glGetAttribLocation(shader_program, name);
-            prg->attribSizes[cnt] = 2;
+            prg->attribSizes[cnt] = cc_features.layered[i] ? 3 : 2;
             ++cnt;
 
             for (int j = 0; j < 2; j++) {
@@ -609,21 +612,78 @@ void GfxRenderingAPIOGL::DeleteTexture(uint32_t texID) {
     glDeleteTextures(1, &texID);
 }
 
-void GfxRenderingAPIOGL::SelectTexture(int tile, GLuint texture_id) {
+void GfxRenderingAPIOGL::ActivateTextureUnit(int tile) {
     if (mLastActiveTexture != tile) {
         mLastActiveTexture = tile;
         glActiveTexture(GL_TEXTURE0 + tile);
     }
-    if (mLastBoundTextures[tile] != texture_id) {
-        mLastBoundTextures[tile] = texture_id;
-        glBindTexture(GL_TEXTURE_2D, texture_id);
+}
+
+void GfxRenderingAPIOGL::SelectTexture(int tile, GLuint texture_id) {
+    if (textures[texture_id].layered) {
+        BindTextureArray(tile, textures[texture_id].array);
+    } else {
+        ActivateTextureUnit(tile);
+        if (mLastBoundTextures[tile] != texture_id) {
+            mLastBoundTextures[tile] = texture_id;
+            glBindTexture(GL_TEXTURE_2D, texture_id);
+        }
     }
     mCurrentTextureIds[tile] = texture_id;
     mCurrentTile = tile;
 }
 
+void GfxRenderingAPIOGL::SelectLayeredTexture(int tile, uint32_t texture_id, bool linear_filter, uint32_t cms,
+                                              uint32_t cmt) {
+    TextureInfo& info = textures[texture_id];
+    info.layered = true;
+    info.array_kind.linear_filter = linear_filter;
+    info.array_kind.cms = cms;
+    info.array_kind.cmt = cmt;
+    info.filtering = !linear_filter ? FILTER_LINEAR : FILTER_THREE_POINT;
+    mCurrentTextureIds[tile] = texture_id;
+    mCurrentTile = tile;
+}
+
+bool GfxRenderingAPIOGL::SharesTextureArray(uint32_t texture_id, uint32_t other_id) const {
+    return textures[texture_id].place.SharesArray(textures[other_id].place);
+}
+
+uint32_t GfxRenderingAPIOGL::GetTextureLayer(uint32_t texture_id) const {
+    return textures[texture_id].place.layer;
+}
+
+void GfxRenderingAPIOGL::BindTextureArray(int tile, GLuint array) {
+    if (mLastBoundArrays[tile] != array) {
+        ActivateTextureUnit(tile);
+        mLastBoundArrays[tile] = array;
+        glBindTexture(GL_TEXTURE_2D_ARRAY, array);
+    }
+}
+
+void GfxRenderingAPIOGL::UploadLayer(const uint8_t* rgba32_buf, uint32_t width, uint32_t height, uint32_t level,
+                                     uint32_t levels) {
+    TextureInfo& info = textures[mCurrentTextureIds[mCurrentTile]];
+    if (level == 0) {
+        info.array_kind.width = info.width = width;
+        info.array_kind.height = info.height = height;
+        info.array_kind.levels = info.mip_levels = levels;
+        info.array = mTextureArrays.Place(info.place, info.array_kind, [this](const auto& kind, uint32_t layers) {
+            return CreateTextureArray(kind, layers);
+        });
+    }
+    BindTextureArray(mCurrentTile, info.array);
+    ActivateTextureUnit(mCurrentTile);
+    glTexSubImage3D(GL_TEXTURE_2D_ARRAY, level, 0, 0, info.place.layer, width, height, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                    rgba32_buf);
+}
+
 void GfxRenderingAPIOGL::UploadTexture(const uint8_t* rgba32_buf, uint32_t width, uint32_t height) {
     if (width == 0 || height == 0) {
+        return;
+    }
+    if (textures[mCurrentTextureIds[mCurrentTile]].layered) {
+        UploadLayer(rgba32_buf, width, height, 0, 1);
         return;
     }
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba32_buf);
@@ -640,6 +700,10 @@ void GfxRenderingAPIOGL::UploadTexture(const uint8_t* rgba32_buf, uint32_t width
 void GfxRenderingAPIOGL::UploadTextureMip(const uint8_t* rgba32_buf, uint32_t width, uint32_t height, uint32_t level,
                                           uint32_t totalLevels) {
     if (width == 0 || height == 0) {
+        return;
+    }
+    if (textures[mCurrentTextureIds[mCurrentTile]].layered) {
+        UploadLayer(rgba32_buf, width, height, level, totalLevels);
         return;
     }
     glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba32_buf);
@@ -672,19 +736,35 @@ static uint32_t gfx_cm_to_opengl(uint32_t val) {
     return 0;
 }
 
+GLint GfxRenderingAPIOGL::MinFilter(bool linear_filter, uint32_t levels) const {
+    const bool linear = linear_filter && mCurrentFilterMode == FILTER_LINEAR;
+    if (levels > 1) {
+        return linear ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST;
+    }
+    return linear ? GL_LINEAR : GL_NEAREST;
+}
+
+GLuint GfxRenderingAPIOGL::CreateTextureArray(const TextureArrayKind& kind, uint32_t layers) {
+    GLuint array;
+    glGenTextures(1, &array);
+    BindTextureArray(mCurrentTile, array);
+    for (uint32_t level = 0; level < kind.levels; level++) {
+        glTexImage3D(GL_TEXTURE_2D_ARRAY, level, GL_RGBA8, std::max(kind.width >> level, 1u),
+                     std::max(kind.height >> level, 1u), layers, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    }
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, kind.levels - 1);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, MinFilter(kind.linear_filter, kind.levels));
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, MinFilter(kind.linear_filter, 1));
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, gfx_cm_to_opengl(kind.cms));
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, gfx_cm_to_opengl(kind.cmt));
+    return array;
+}
+
 void GfxRenderingAPIOGL::SetSamplerParameters(int tile, bool linear_filter, uint32_t cms, uint32_t cmt) {
-    if (mLastActiveTexture != tile) {
-        mLastActiveTexture = tile;
-        glActiveTexture(GL_TEXTURE0 + tile);
-    }
-    const GLint filter = linear_filter && mCurrentFilterMode == FILTER_LINEAR ? GL_LINEAR : GL_NEAREST;
+    ActivateTextureUnit(tile);
     const TextureInfo& info = textures[mCurrentTextureIds[tile]];
-    GLint minFilter = filter;
-    if (info.mip_levels > 1) {
-        minFilter = filter == GL_LINEAR ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST;
-    }
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, minFilter);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, MinFilter(linear_filter, info.mip_levels));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, MinFilter(linear_filter, 1));
     textures[mCurrentTextureIds[tile]].filtering = !linear_filter ? FILTER_LINEAR : FILTER_THREE_POINT;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, gfx_cm_to_opengl(cms));
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, gfx_cm_to_opengl(cmt));
@@ -839,6 +919,10 @@ void GfxRenderingAPIOGL::Init() {
     mPixelDepthRbSize = 1;
 
     glGetIntegerv(GL_MAX_SAMPLES, &mMaxMsaaLevel);
+
+    GLint major = 0;
+    glGetIntegerv(GL_MAJOR_VERSION, &major); // an error before 3.0, which leaves it 0
+    mSupportsTextureArrays = major >= 3;
 }
 
 void GfxRenderingAPIOGL::OnResize() {
@@ -1198,6 +1282,13 @@ GfxRenderingAPIOGL::GetPixelDepth(int fb_id, const std::set<std::pair<float, flo
 void GfxRenderingAPIOGL::SetTextureFilter(FilteringMode mode) {
     gfx_texture_cache_clear();
     mCurrentFilterMode = mode;
+    // The arrays were made for the old filter
+    mTextureArrays.Clear([](GLuint array) { glDeleteTextures(1, &array); });
+    std::fill(std::begin(mLastBoundArrays), std::end(mLastBoundArrays), 0);
+    for (TextureInfo& info : textures) {
+        info.place = {};
+        info.array = 0;
+    }
 }
 
 FilteringMode GfxRenderingAPIOGL::GetTextureFilter() {

@@ -33,8 +33,13 @@ struct Vertex {
     @{update_floats(4)}
     @for(i in 0..2)
         @if(o_textures[i])
-            float2 texCoord@{i} [[attribute(@{get_vertex_index()})]];
-            @{update_floats(2)}
+            @if(o_layered[i])
+                float3 texCoord@{i} [[attribute(@{get_vertex_index()})]];
+                @{update_floats(3)}
+            @else
+                float2 texCoord@{i} [[attribute(@{get_vertex_index()})]];
+                @{update_floats(2)}
+            @end
             @for(j in 0..2)
                 @if(o_clamp[i][j])
                     @if(j == 0)
@@ -70,6 +75,9 @@ struct ProjectedVertex {
     @for(i in 0..2)
         @if(o_textures[i])
             float2 texCoord@{i};
+            @if(o_layered[i])
+                uint texLayer@{i} [[flat]];
+            @end
             @for(j in 0..2)
                 @if(o_clamp[i][j])
                     @if(j == 0)
@@ -101,7 +109,10 @@ vertex ProjectedVertex vertexShader(Vertex in [[stage_in]]) {
     ProjectedVertex out;
     @for(i in 0..2)
         @if(o_textures[i])
-            out.texCoord@{i} = in.texCoord@{i};
+            out.texCoord@{i} = in.texCoord@{i}.xy;
+            @if(o_layered[i])
+                out.texLayer@{i} = uint(in.texCoord@{i}.z);
+            @end
             @for(j in 0..2)
                 @if(o_clamp[i][j])
                     @if(j == 0)
@@ -160,6 +171,39 @@ float4 hookTexture2D(thread const texture2d<float> tex, thread const sampler tex
     return tex.sample(texSmplr, uv);
 }
 
+@if(o_layered[0] || o_layered[1])
+float4 hookTextureLayer(thread const texture2d_array<float> tex, thread const sampler texSmplr, thread const float2& uv, thread const float2& texSize, thread const int filtering, thread const uint layer) {
+@if(o_three_point_filtering)
+    if(filtering == @{FILTER_THREE_POINT}) {
+        float2 offset = fract((uv * texSize) - float2(0.5));
+        offset -= float2(step(1.0, offset.x + offset.y));
+        float4 c0 = tex.sample(texSmplr, uv - offset / texSize, layer);
+        float4 c1 = tex.sample(texSmplr, uv - float2(offset.x - sign(offset.x), offset.y) / texSize, layer);
+        float4 c2 = tex.sample(texSmplr, uv - float2(offset.x, offset.y - sign(offset.y)) / texSize, layer);
+        return c0 + abs(offset.x) * (c1 - c0) + abs(offset.y) * (c2 - c0);
+    }
+@end
+    return tex.sample(texSmplr, uv, layer);
+}
+
+@if(o_mip_lod)
+float4 hookTextureLayerLod(thread const texture2d_array<float> tex, thread const sampler texSmplr, thread const float2& uv, thread const float2& texSize, thread const int filtering, thread const uint layer, thread const float lod) {
+@if(o_three_point_filtering)
+    if(filtering == @{FILTER_THREE_POINT}) {
+        float2 size = max(floor(texSize / exp2(lod)), float2(1.0));
+        float2 offset = fract((uv * size) - float2(0.5));
+        offset -= float2(step(1.0, offset.x + offset.y));
+        float4 c0 = tex.sample(texSmplr, uv - offset / size, layer, level(lod));
+        float4 c1 = tex.sample(texSmplr, uv - float2(offset.x - sign(offset.x), offset.y) / size, layer, level(lod));
+        float4 c2 = tex.sample(texSmplr, uv - float2(offset.x, offset.y - sign(offset.y)) / size, layer, level(lod));
+        return c0 + abs(offset.x) * (c1 - c0) + abs(offset.y) * (c2 - c0);
+    }
+@end
+    return tex.sample(texSmplr, uv, layer, level(lod));
+}
+@end
+@end
+
 @if(o_mip_lod)
 float4 filter3pointLod(thread const texture2d<float> tex, thread const sampler texSmplr, thread const float2& texCoord, thread const float2& texSize, thread const float lod) {
     float2 size = max(floor(texSize / exp2(lod)), float2(1.0));
@@ -190,11 +234,15 @@ fragment FragOut fragmentShader(
     ProjectedVertex in [[stage_in]],
     constant FrameUniforms &frameUniforms [[buffer(0)]],
     constant DrawUniforms &drawUniforms [[buffer(1)]]
-@if(o_textures[0])
-    , texture2d<float> uTex0 [[texture(0)]], sampler uTex0Smplr [[sampler(0)]]
-@end
-@if(o_textures[1])
-    , texture2d<float> uTex1 [[texture(1)]], sampler uTex1Smplr [[sampler(1)]]
+@for(i in 0..2)
+    @if(o_textures[i])
+        @if(o_layered[i])
+            , texture2d_array<float> uTex@{i} [[texture(@{i})]]
+        @else
+            , texture2d<float> uTex@{i} [[texture(@{i})]]
+        @end
+        , sampler uTex@{i}Smplr [[sampler(@{i})]]
+    @end
 @end
 @if(o_masks[0])
     , texture2d<float> uTexMask0 [[texture(2)]]
@@ -255,9 +303,17 @@ fragment FragOut fragmentShader(
             @end
 
             @if(i == 0 && o_mip_lod)
-                float4 texVal0 = hookTextureLod(uTex0, uTex0Smplr, vTexCoordAdj0, texSize0, drawUniforms.textureFiltering[0], lodTile0);
+                @if(o_layered[0])
+                    float4 texVal0 = hookTextureLayerLod(uTex0, uTex0Smplr, vTexCoordAdj0, texSize0, drawUniforms.textureFiltering[0], in.texLayer0, lodTile0);
+                @else
+                    float4 texVal0 = hookTextureLod(uTex0, uTex0Smplr, vTexCoordAdj0, texSize0, drawUniforms.textureFiltering[0], lodTile0);
+                @end
             @else
-                float4 texVal@{i} = hookTexture2D(uTex@{i}, uTex@{i}Smplr, vTexCoordAdj@{i}, texSize@{i}, drawUniforms.textureFiltering[@{i}]);
+                @if(o_layered[i])
+                    float4 texVal@{i} = hookTextureLayer(uTex@{i}, uTex@{i}Smplr, vTexCoordAdj@{i}, texSize@{i}, drawUniforms.textureFiltering[@{i}], in.texLayer@{i});
+                @else
+                    float4 texVal@{i} = hookTexture2D(uTex@{i}, uTex@{i}Smplr, vTexCoordAdj@{i}, texSize@{i}, drawUniforms.textureFiltering[@{i}]);
+                @end
             @end
 
             @if(o_masks[i])
@@ -279,7 +335,11 @@ fragment FragOut fragmentShader(
     @end
 
     @if(o_mip_lod)
-        float4 texVal1 = hookTextureLod(uTex0, uTex0Smplr, vTexCoordAdj0, texSize0, drawUniforms.textureFiltering[0], lodTile1);
+        @if(o_layered[0])
+            float4 texVal1 = hookTextureLayerLod(uTex0, uTex0Smplr, vTexCoordAdj0, texSize0, drawUniforms.textureFiltering[0], in.texLayer0, lodTile1);
+        @else
+            float4 texVal1 = hookTextureLod(uTex0, uTex0Smplr, vTexCoordAdj0, texSize0, drawUniforms.textureFiltering[0], lodTile1);
+        @end
     @end
     
     @if(o_alpha)

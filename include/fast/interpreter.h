@@ -81,8 +81,10 @@ enum class ShaderOpts {
     TEXEL0_BLEND,
     TEXEL1_BLEND,
     PRIM_DEPTH,
-    MIP_LOD,      // TEXEL1 is TEXEL0's next mip level
-    FB_INTENSITY, // TEXEL0 is a framebuffer read through an 8-bit I or CI tile: its red is its alpha too
+    MIP_LOD,        // TEXEL1 is TEXEL0's next mip level
+    FB_INTENSITY,   // TEXEL0 is a framebuffer read through an 8-bit I or CI tile: its red is its alpha too
+    TEXEL0_LAYERED, // the texture is a layer of an array
+    TEXEL1_LAYERED,
     PRISM_SHADER, // 16-bit width
     MAX
 };
@@ -122,6 +124,7 @@ struct CCFeatures {
     bool used_masks[2];
     bool used_blend[2];
     bool clamp[2][2];
+    bool layered[2];
     int numInputs;
     bool do_single[2][2];
     bool do_multiply[2][2];
@@ -140,7 +143,7 @@ class GfxRenderingAPI;
 class GfxWindowBackend;
 
 constexpr size_t MAX_SEGMENT_POINTERS = 16;
-constexpr size_t SHADER_ID_SHIFT = 19;
+constexpr size_t SHADER_ID_SHIFT = static_cast<size_t>(ShaderOpts::PRISM_SHADER);
 constexpr int16_t ShaderIdUnmask(uint64_t id) {
     return (id >> SHADER_ID_SHIFT) & 0xFFFF;
 }
@@ -183,6 +186,15 @@ struct GfxDimensions {
     float aspect_ratio;
 };
 
+// Empty for a texture outside an array, which has its sampler in TextureCacheValue
+struct TextureArraySampler {
+    bool layered;
+    bool linear_filter;
+    uint8_t cms, cmt;
+
+    bool operator==(const TextureArraySampler&) const noexcept = default;
+};
+
 struct TextureCacheKey {
     const uint8_t* texture_addr;
     const uint8_t* palette_addrs[2];
@@ -190,6 +202,7 @@ struct TextureCacheKey {
     uint8_t palette_index;
     uint32_t size_bytes;
     uint8_t mip_levels;
+    TextureArraySampler sampler;
 
     bool operator==(const TextureCacheKey&) const noexcept = default;
 
@@ -364,14 +377,14 @@ extern GfxExecStack g_exec_stack;
 struct GfxTextureCache {
     TextureCacheMap map;
     std::list<TextureCacheMapIter> lru;
-    std::vector<uint32_t> free_texture_ids;
+    std::vector<uint32_t> free_texture_ids[2]; // [layered]
 };
 
 struct ColorCombiner {
     uint64_t shader_id0;
     uint64_t shader_id1;
     bool usedTextures[2];
-    struct ShaderProgram* prg[16];
+    struct ShaderProgram* prg[64]; // bits 0 to 3 clamped axes, 4 and 5 layered textures
     uint8_t shader_input_mapping[2][7];
 };
 
@@ -514,6 +527,7 @@ class Interpreter {
     void GfxSpTri1(uint8_t vtx1Idx, uint8_t vtx2Idx, uint8_t vtx3Idx, bool isRect);
     void UpdateDrawSetup(bool isRect);
     void EmitTriangle(LoadedVertex* const vertices[3]);
+    bool CanLayerTexture(int slot, uint32_t tile) const;
     void GfxSpGeometryMode(uint32_t clear, uint32_t set);
     void GfxSpExtraGeometryMode(uint32_t clear, uint32_t set);
     void GfxSpMovememF3dex2(uint8_t index, uint8_t offset, const void* data);
@@ -586,6 +600,8 @@ class Interpreter {
     DrawSetup mDraw{};
     bool mDrawSetupDirty = true;
     bool mTextureUnitStale[SHADER_MAX_TEXTURES]{}; // May not have mRenderingState.mTextures[i] bound
+    bool mTextureFbBound = false;                  // Slot 0 samples a framebuffer, selected either way
+    TextureArraySampler mImportSampler{};
     uint32_t mImportTile = 0;
     std::vector<uint8_t> mMipDecodeBuffer;
     std::vector<uint8_t> mMipLevelBuffer;

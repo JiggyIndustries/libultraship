@@ -8,6 +8,7 @@
 #include <string>
 #include <unordered_map>
 #include "gfx_rendering_api.h"
+#include "gfx_texture_arrays.h"
 #include "d3d11.h"
 #include "d3dcompiler.h"
 
@@ -48,6 +49,14 @@ struct TextureData {
     uint32_t height;
     bool linear_filtering;
     uint32_t mip_levels;
+    bool layered; // in an array, so texture and resource_view are the array's
+    TextureArrayKind array_kind;
+    TextureLayer place;
+};
+
+struct TextureArrayD3D11 {
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> resource_view;
 };
 
 struct FramebufferDX11 {
@@ -98,6 +107,12 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
         return true;
     }
     void SetSamplerParameters(int sampler, bool linear_filter, uint32_t cms, uint32_t cmt) override;
+    bool SupportsTextureArrays() const override {
+        return true;
+    }
+    void SelectLayeredTexture(int tile, uint32_t textureId, bool linear_filter, uint32_t cms, uint32_t cmt) override;
+    bool SharesTextureArray(uint32_t textureId, uint32_t otherId) const override;
+    uint32_t GetTextureLayer(uint32_t textureId) const override;
     void SetDepthTestAndMask(bool depth_test, bool z_upd) override;
     void SetCurrentPrimDepth(float depth) override;
     void SetZmodeDecal(bool decal) override;
@@ -141,6 +156,8 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     void CreateDepthStencilObjects(uint32_t width, uint32_t height, uint32_t msaa_count, ID3D11DepthStencilView** view,
                                    ID3D11ShaderResourceView** srv);
     ID3D11SamplerState* GetSamplerState(bool linear_filter, uint32_t cms, uint32_t cmt);
+    void UploadLayer(const uint8_t* rgba32Buf, uint32_t width, uint32_t height, uint32_t level, uint32_t levels);
+    TextureArrayD3D11 CreateTextureArray(const TextureArrayKind& kind, uint32_t layers);
 
     HMODULE mDX11Module;
 
@@ -176,7 +193,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     PerDrawCB mPerDrawCbData{};
     PerPrimDepthCB mPerPrimDepthCbData;
 
-    std::map<std::pair<uint64_t, uint32_t>, struct ShaderProgramD3D11> mShaderProgramPool;
+    std::map<std::pair<uint64_t, uint64_t>, struct ShaderProgramD3D11> mShaderProgramPool;
 
     struct VertexShaderD3D11 {
         Microsoft::WRL::ComPtr<ID3DBlob> code;
@@ -185,6 +202,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     std::unordered_map<std::string, VertexShaderD3D11> mVertexShadersBySource;
 
     std::vector<struct TextureData> mTextures;
+    TextureArrays<TextureArrayD3D11> mTextureArrays;
     int mCurrentTile;
     uint32_t mCurrentTextureIds[SHADER_MAX_TEXTURES] = {};
 

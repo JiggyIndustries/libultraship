@@ -498,7 +498,7 @@ std::shared_ptr<Ship::IResource> Interpreter::ResolveResourceCached(const char* 
 
 void Interpreter::TextureCacheClear() {
     for (const auto& entry : mTextureCache.map) {
-        mTextureCache.free_texture_ids.push_back(entry.second.texture_id);
+        mTextureCache.free_texture_ids[entry.first.sampler.layered].push_back(entry.second.texture_id);
     }
     mTextureCache.map.clear();
     mTextureCache.lru.clear();
@@ -518,12 +518,19 @@ void Interpreter::ShaderCacheClear() {
 }
 
 bool Interpreter::TextureCacheLookup(int i, const TextureCacheKey& key) {
+    if (i == 0) {
+        mTextureFbBound = false;
+    }
     TextureCacheMap::iterator it = mTextureCache.map.find(key);
     TextureCacheNode** n = &mRenderingState.mTextures[i];
 
     if (it != mTextureCache.map.end()) {
         if (*n != &*it || mTextureUnitStale[i]) {
-            Flush();
+            // Two textures in one array differ by the layer their vertices carry
+            if (mTextureUnitStale[i] || *n == nullptr ||
+                !mRapi->SharesTextureArray((*n)->second.texture_id, it->second.texture_id)) {
+                Flush();
+            }
             mRapi->SelectTexture(i, it->second.texture_id);
             *n = &*it;
             mTextureUnitStale[i] = false;
@@ -538,7 +545,7 @@ bool Interpreter::TextureCacheLookup(int i, const TextureCacheKey& key) {
     if (mTextureCache.map.size() >= TEXTURE_CACHE_MAX_SIZE) {
         // Remove the texture that was least recently used
         it = mTextureCache.lru.front().it;
-        mTextureCache.free_texture_ids.push_back(it->second.texture_id);
+        mTextureCache.free_texture_ids[it->first.sampler.layered].push_back(it->second.texture_id);
         for (int j = 0; j < SHADER_MAX_TEXTURES; j++) {
             if (mRenderingState.mTextures[j] == &*it)
                 mRenderingState.mTextures[j] = nullptr;
@@ -548,9 +555,10 @@ bool Interpreter::TextureCacheLookup(int i, const TextureCacheKey& key) {
     }
 
     uint32_t texture_id;
-    if (!mTextureCache.free_texture_ids.empty()) {
-        texture_id = mTextureCache.free_texture_ids.back();
-        mTextureCache.free_texture_ids.pop_back();
+    std::vector<uint32_t>& freeIds = mTextureCache.free_texture_ids[key.sampler.layered];
+    if (!freeIds.empty()) {
+        texture_id = freeIds.back();
+        freeIds.pop_back();
     } else {
         texture_id = mRapi->NewTexture();
     }
@@ -560,8 +568,12 @@ bool Interpreter::TextureCacheLookup(int i, const TextureCacheKey& key) {
     node->second.texture_id = texture_id;
     node->second.lru_location = mTextureCache.lru.insert(mTextureCache.lru.end(), { it });
 
-    mRapi->SelectTexture(i, texture_id);
-    mRapi->SetSamplerParameters(i, false, 0, 0);
+    if (key.sampler.layered) {
+        mRapi->SelectLayeredTexture(i, texture_id, key.sampler.linear_filter, key.sampler.cms, key.sampler.cmt);
+    } else {
+        mRapi->SelectTexture(i, texture_id);
+        mRapi->SetSamplerParameters(i, false, 0, 0);
+    }
     *n = node;
     return false;
 }
@@ -586,7 +598,7 @@ void Interpreter::TextureCacheDelete(const uint8_t* origAddr) {
                         mRenderingState.mTextures[j] = nullptr;
                 }
                 mTextureCache.lru.erase(it->second.lru_location);
-                mTextureCache.free_texture_ids.push_back(it->second.texture_id);
+                mTextureCache.free_texture_ids[it->first.sampler.layered].push_back(it->second.texture_id);
                 mTextureCache.map.erase(it->first);
                 again = true;
                 break;
@@ -1578,7 +1590,7 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
         if (fbIt != mFbTextures.end()) {
             Flush();
             mRapi->SelectTextureFb(FrameBufferToSample(fbIt->second));
-            mTextureUnitStale[0] = true;
+            mTextureUnitStale[0] = mTextureFbBound = true;
             mRdp->textures_changed[i] = false;
             return;
         }
@@ -1586,7 +1598,7 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
         if (mRdp->loaded_texture[tmemIdex].fb_tile) {
             Flush();
             mRapi->SelectTextureFb(FrameBufferToSample(mRdp->loaded_texture[tmemIdex].fb_id));
-            mTextureUnitStale[0] = true;
+            mTextureUnitStale[0] = mTextureFbBound = true;
             mRdp->textures_changed[i] = false;
             return;
         }
@@ -1630,6 +1642,7 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
         key = { origAddr, {}, fmt, siz, paletteIndex, origSizeBytes };
     }
     key.mip_levels = mCurrentMipExtraLevels;
+    key.sampler = mImportSampler;
 
     if (TextureCacheLookup(i, key)) {
         return;
@@ -2160,6 +2173,19 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     }
 }
 
+// A framebuffer can't be a layer, and a custom shader, a mask or a replacement samples a plain texture.
+bool Interpreter::CanLayerTexture(int slot, uint32_t tile) const {
+    const auto& slotTexture = mRdp->loaded_texture[slot];
+    if (!mRapi->SupportsTextureArrays() || !mShaderStack.empty() || slotTexture.masked || slotTexture.blended) {
+        return false;
+    }
+    if (slot == 0 && mTextureFbSelected && !mRdp->textures_changed[0]) {
+        return false;
+    }
+    const auto& loaded = mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index];
+    return !loaded.fb_tile && (mFbTextures.empty() || !mFbTextures.contains((uintptr_t)loaded.addr));
+}
+
 // Runs again only after a command IsDrawSetupNeutral doesn't list.
 void Interpreter::UpdateDrawSetup(bool is_rect) {
     // depth_test is set when the fragment has a depth value to compare (either from vertex Z via
@@ -2302,6 +2328,8 @@ void Interpreter::UpdateDrawSetup(bool is_rect) {
     uint8_t fbTileWrapS[2] = {}, fbTileWrapT[2] = {};
     bool fbTileGameDepth[2] = {};
     uint32_t effective_tile[2];
+    uint32_t layered = 0;
+    float layer[2] = {};
 
     for (int i = 0; i < 2; i++) {
         uint32_t tile = mRdp->first_tile_index + i;
@@ -2313,30 +2341,6 @@ void Interpreter::UpdateDrawSetup(bool is_rect) {
         effective_tile[i] = tile;
 
         if (comb->usedTextures[i]) {
-            // A texture with and without its chain are separate cache entries
-            if (i == 0 && !mTextureFbSelected && mRenderingState.mTextures[0] != nullptr &&
-                mRenderingState.mTextures[0]->first.mip_levels != mipExtraLevels) {
-                mRdp->textures_changed[0] = true;
-            }
-            if (mRdp->textures_changed[i]) {
-                if (mRdp->loaded_texture[i].masked || mRdp->loaded_texture[i].blended) {
-                    Flush();
-                }
-                mCurrentMipExtraLevels = i == 0 ? mipExtraLevels : 0;
-                ImportTexture(i, tile, false);
-                mCurrentMipExtraLevels = 0;
-                if (i == 0) {
-                    mTextureFbSelected = false;
-                }
-                if (mRdp->loaded_texture[i].masked) {
-                    ImportTextureMask(SHADER_FIRST_MASK_TEXTURE + i, tile);
-                }
-                if (mRdp->loaded_texture[i].blended) {
-                    ImportTexture(SHADER_FIRST_REPLACEMENT_TEXTURE + i, tile, true);
-                }
-                mRdp->textures_changed[i] = false;
-            }
-
             uint8_t cms = mRdp->texture_tile[tile].cms;
             uint8_t cmt = mRdp->texture_tile[tile].cmt;
 
@@ -2436,11 +2440,49 @@ void Interpreter::UpdateDrawSetup(bool is_rect) {
                 cmt &= ~G_TX_CLAMP;
             }
 
+            const bool linear_filter = (mRdp->other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT;
+            TextureArraySampler sampler{};
+            if (CanLayerTexture(i, tile)) {
+                sampler = { true, linear_filter, cms, cmt };
+            }
+
+            // A texture with and without its chain are separate cache entries, and so is one in an array
+            const TextureCacheNode* bound = mRenderingState.mTextures[i];
+            if (bound != nullptr && !(i == 0 && mTextureFbSelected) &&
+                ((i == 0 && bound->first.mip_levels != mipExtraLevels) ||
+                 (!(i == 0 && mTextureFbBound) && bound->first.sampler != sampler))) {
+                mRdp->textures_changed[i] = true;
+            }
+            if (mRdp->textures_changed[i]) {
+                if (mRdp->loaded_texture[i].masked || mRdp->loaded_texture[i].blended) {
+                    Flush();
+                }
+                mCurrentMipExtraLevels = i == 0 ? mipExtraLevels : 0;
+                mImportSampler = sampler;
+                ImportTexture(i, tile, false);
+                mCurrentMipExtraLevels = 0;
+                mImportSampler = {};
+                if (i == 0) {
+                    mTextureFbSelected = false;
+                }
+                if (mRdp->loaded_texture[i].masked) {
+                    ImportTextureMask(SHADER_FIRST_MASK_TEXTURE + i, tile);
+                }
+                if (mRdp->loaded_texture[i].blended) {
+                    ImportTexture(SHADER_FIRST_REPLACEMENT_TEXTURE + i, tile, true);
+                }
+                mRdp->textures_changed[i] = false;
+            }
+
             if (mRenderingState.mTextures[i] == nullptr) {
                 continue;
             }
+            if (sampler.layered) {
+                layered |= 1 << i;
+                layer[i] = mRapi->GetTextureLayer(mRenderingState.mTextures[i]->second.texture_id);
+                continue;
+            }
 
-            bool linear_filter = (mRdp->other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT;
             if (linear_filter != mRenderingState.mTextures[i]->second.linear_filter ||
                 cms != mRenderingState.mTextures[i]->second.cms || cmt != mRenderingState.mTextures[i]->second.cmt) {
                 Flush();
@@ -2458,10 +2500,12 @@ void Interpreter::UpdateDrawSetup(bool is_rect) {
         }
     }
 
-    struct ShaderProgram* prg = comb->prg[tm];
+    const uint32_t variant = tm | layered << 4;
+    struct ShaderProgram* prg = comb->prg[variant];
     if (prg == NULL) {
-        comb->prg[tm] = prg =
-            LookupOrCreateShaderProgram(comb->shader_id0, comb->shader_id1 | tm * SHADER_OPT(TEXEL0_CLAMP_S));
+        comb->prg[variant] = prg =
+            LookupOrCreateShaderProgram(comb->shader_id0, comb->shader_id1 | tm * SHADER_OPT(TEXEL0_CLAMP_S) |
+                                                              layered * SHADER_OPT(TEXEL0_LAYERED));
     }
     if (prg != mRenderingState.mShaderProgram) {
         Flush();
@@ -2551,6 +2595,9 @@ void Interpreter::UpdateDrawSetup(bool is_rect) {
             uv.u.perTexel *= fit;
         }
         at += 2;
+        if (layered & (1 << t)) {
+            d.vertex[at++] = layer[t];
+        }
         if (tm & (1 << 2 * t)) {
             d.vertex[at++] = (tex_width2[t] - 0.5f) / tex_width[t];
         }
@@ -4728,7 +4775,7 @@ bool gfx_set_timg_fb_handler_custom(F3DGfx** cmd0) {
 
     gfx->Flush();
     gfx->mRapi->SelectTextureFb((uint32_t)cmd->words.w1);
-    gfx->mTextureUnitStale[0] = true;
+    gfx->mTextureUnitStale[0] = gfx->mTextureFbBound = true;
     gfx->mTextureFbSelected = true;
     gfx->mRdp->textures_changed[0] = false;
     gfx->mRdp->textures_changed[1] = false;
@@ -5995,6 +6042,8 @@ void gfx_cc_get_features(uint64_t shader_id0, uint64_t shader_id1, struct CCFeat
     cc_features->opt_prim_depth = (shader_id1 & SHADER_OPT(PRIM_DEPTH)) != 0;
     cc_features->opt_mip_lod = (shader_id1 & SHADER_OPT(MIP_LOD)) != 0;
     cc_features->opt_fb_intensity = (shader_id1 & SHADER_OPT(FB_INTENSITY)) != 0;
+    cc_features->layered[0] = (shader_id1 & SHADER_OPT(TEXEL0_LAYERED)) != 0;
+    cc_features->layered[1] = (shader_id1 & SHADER_OPT(TEXEL1_LAYERED)) != 0;
 
     cc_features->clamp[0][0] = shader_id1 & SHADER_OPT(TEXEL0_CLAMP_S);
     cc_features->clamp[0][1] = shader_id1 & SHADER_OPT(TEXEL0_CLAMP_T);

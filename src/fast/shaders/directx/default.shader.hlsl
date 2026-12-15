@@ -14,7 +14,12 @@ struct PSInput {
 @for(i in 0..2)
     @if(o_textures[i])
         float2 uv@{i} : TEXCOORD@{i};
-        @{update_floats(2)}
+        @if(o_layered[i])
+            nointerpolation float texLayer@{i} : TEXLAYER@{i};
+            @{update_floats(3)}
+        @else
+            @{update_floats(2)}
+        @end
         @for(j in 0..2)
             @if(o_clamp[i][j])
                 @if(j == 0)
@@ -48,13 +53,15 @@ float4 grayscale : GRAYSCALE;
 @end
 };
 
-@if(o_textures[0]) 
-    Texture2D g_texture0 : register(t0);
-    SamplerState g_sampler0 : register(s0);
-@end
-@if(o_textures[1]) 
-    Texture2D g_texture1 : register(t1);
-    SamplerState g_sampler1 : register(s1);
+@for(i in 0..2)
+    @if(o_textures[i])
+        @if(o_layered[i])
+            Texture2DArray g_texture@{i} : register(t@{i});
+        @else
+            Texture2D g_texture@{i} : register(t@{i});
+        @end
+        SamplerState g_sampler@{i} : register(s@{i});
+    @end
 @end
 
 @if(o_masks[0]) Texture2D g_textureMask0 : register(t2);
@@ -98,6 +105,23 @@ float4 tex2D3PointFilter(in Texture2D tex, in SamplerState tSampler, in float2 t
 }
 @end
 
+@if(o_layered[0] || o_layered[1])
+float4 SampleLayer(in int id, in Texture2DArray tex, in SamplerState tSampler, in float2 texCoord, in float layer) {
+@if(o_three_point_filtering)
+    if (textures[id].linear_filtering) {
+        float2 texSize = float2(textures[id].width, textures[id].height);
+        float2 offset = frac(texCoord * texSize - float2(0.5, 0.5));
+        offset -= step(1.0, offset.x + offset.y);
+        float4 c0 = tex.Sample(tSampler, float3(texCoord - offset / texSize, layer));
+        float4 c1 = tex.Sample(tSampler, float3(texCoord - float2(offset.x - sign(offset.x), offset.y) / texSize, layer));
+        float4 c2 = tex.Sample(tSampler, float3(texCoord - float2(offset.x, offset.y - sign(offset.y)) / texSize, layer));
+        return c0 + abs(offset.x)*(c1-c0) + abs(offset.y)*(c2-c0);
+    }
+@end
+    return tex.Sample(tSampler, float3(texCoord, layer));
+}
+@end
+
 @if(o_prim_depth || o_mip_lod || o_alpha_threshold)
 cbuffer PerPrimDepthCB : register(b2) {
     float prim_depth;
@@ -121,6 +145,22 @@ float4 tex2D3PointFilterLod(in Texture2D tex, in SamplerState tSampler, in float
 }
 @end
 
+@if(o_layered[0])
+float4 SampleTexel0Lod(in float2 tc, in float layer, in float lod) {
+@if(o_three_point_filtering)
+    if (textures[0].linear_filtering) {
+        float2 size = max(floor(float2(textures[0].width, textures[0].height) / exp2(lod)), float2(1.0, 1.0));
+        float2 offset = frac(tc * size - float2(0.5, 0.5));
+        offset -= step(1.0, offset.x + offset.y);
+        float4 c0 = g_texture0.SampleLevel(g_sampler0, float3(tc - offset / size, layer), lod);
+        float4 c1 = g_texture0.SampleLevel(g_sampler0, float3(tc - float2(offset.x - sign(offset.x), offset.y) / size, layer), lod);
+        float4 c2 = g_texture0.SampleLevel(g_sampler0, float3(tc - float2(offset.x, offset.y - sign(offset.y)) / size, layer), lod);
+        return c0 + abs(offset.x)*(c1-c0) + abs(offset.y)*(c2-c0);
+    }
+@end
+    return g_texture0.SampleLevel(g_sampler0, float3(tc, layer), lod);
+}
+@else
 float4 SampleTexel0Lod(in float2 tc, in float lod) {
 @if(o_three_point_filtering)
     if (textures[0].linear_filtering) {
@@ -130,12 +170,17 @@ float4 SampleTexel0Lod(in float2 tc, in float lod) {
     return g_texture0.SampleLevel(g_sampler0, tc, lod);
 }
 @end
+@end
 
 PSInput VSMain(
     float4 position : POSITION
 @for(i in 0..2)
     @if(o_textures[i])
-        , float2 uv@{i} : TEXCOORD@{i}
+        @if(o_layered[i])
+            , float3 uv@{i} : TEXCOORD@{i}
+        @else
+            , float2 uv@{i} : TEXCOORD@{i}
+        @end
     @end
     @for(j in 0..2)
         @if(o_clamp[i][j])
@@ -165,7 +210,10 @@ PSInput VSMain(
     result.position = position;
     @for(i in 0..2)
         @if(o_textures[i])
-            result.uv@{i} = uv@{i};
+            result.uv@{i} = uv@{i}.xy;
+            @if(o_layered[i])
+                result.texLayer@{i} = uv@{i}.z;
+            @end
             @for(j in 0..2)
                 @if(o_clamp[i][j])
                     @if(j == 0)
@@ -256,7 +304,12 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
             @{t = o_clamp[i][1]}
             @if(s || t)
                 int2 texSize@{i};
-                g_texture@{i}.GetDimensions(texSize@{i}.x, texSize@{i}.y);
+                @if(o_layered[i])
+                    int layers@{i};
+                    g_texture@{i}.GetDimensions(texSize@{i}.x, texSize@{i}.y, layers@{i});
+                @else
+                    g_texture@{i}.GetDimensions(texSize@{i}.x, texSize@{i}.y);
+                @end
                 @if(s && t)
                     tc@{i} = clamp(tc@{i}, 0.5 / texSize@{i}, float2(input.texClampS@{i}, input.texClampT@{i}));
                 @elseif(s)
@@ -268,7 +321,11 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
 
             // Nested rather than an elseif: prism drops the rest of the block after a taken elseif branch
             @if(i == 0 && o_mip_lod)
-                float4 texVal0 = SampleTexel0Lod(tc0, lodTile0);
+                @if(o_layered[0])
+                    float4 texVal0 = SampleTexel0Lod(tc0, input.texLayer0, lodTile0);
+                @else
+                    float4 texVal0 = SampleTexel0Lod(tc0, lodTile0);
+                @end
                 @if(o_masks[0])
                     @if(o_blend[0])
                         float4 blendVal0 = g_textureBlend0.Sample(g_sampler0, tc0);
@@ -277,6 +334,9 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
                     @end
                     texVal0 = lerp(texVal0, blendVal0, g_textureMask0.Sample(g_sampler0, tc0).a);
                 @end
+            @else
+            @if(o_layered[i])
+                float4 texVal@{i} = SampleLayer(@{i}, g_texture@{i}, g_sampler@{i}, tc@{i}, input.texLayer@{i});
             @else
             @if(o_three_point_filtering)
                 float4 texVal@{i};
@@ -319,6 +379,7 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
                 @end
             @end
             @end
+            @end
 
             @if(i == 0 && o_fb_intensity)
                 texVal0.a = texVal0.r;
@@ -327,7 +388,11 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
     @end
 
     @if(o_mip_lod)
-        float4 texVal1 = SampleTexel0Lod(tc0, lodTile1);
+        @if(o_layered[0])
+            float4 texVal1 = SampleTexel0Lod(tc0, input.texLayer0, lodTile1);
+        @else
+            float4 texVal1 = SampleTexel0Lod(tc0, lodTile1);
+        @end
     @end
 
     @if(o_alpha) 

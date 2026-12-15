@@ -51,6 +51,18 @@ class GfxRenderingAPI {
     virtual bool SupportsMipmaps() const {
         return false;
     }
+    // The upload after SelectLayeredTexture gives the id its array and layer.
+    virtual bool SupportsTextureArrays() const {
+        return false;
+    }
+    virtual void SelectLayeredTexture(int tile, uint32_t textureId, bool linear_filter, uint32_t cms, uint32_t cmt) {
+    }
+    virtual bool SharesTextureArray(uint32_t textureId, uint32_t otherId) const {
+        return false;
+    }
+    virtual uint32_t GetTextureLayer(uint32_t textureId) const {
+        return 0;
+    }
     virtual void SetSamplerParameters(int sampler, bool linear_filter, uint32_t cms, uint32_t cmt) = 0;
     virtual void SetDepthTestAndMask(bool depth_test, bool z_upd) = 0;
     virtual void SetZmodeDecal(bool decal) = 0;

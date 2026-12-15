@@ -7,9 +7,15 @@
 
     @for(i in 0..2)
         @if(o_textures[i])
-            @{attr} vec2 aTexCoord@{i};
+            @if(o_layered[i])
+                @{attr} vec3 aTexCoord@{i};
+                @{out} float vTexLayer@{i};
+                @{update_floats(3)}
+            @else
+                @{attr} vec2 aTexCoord@{i};
+                @{update_floats(2)}
+            @end
             @{out} vec2 vTexCoord@{i};
-            @{update_floats(2)}
             @for(j in 0..2)
                 @if(o_clamp[i][j])
                     @if(j == 0)
@@ -52,7 +58,7 @@
     void main() {
         @for(i in 0..2)
             @if(o_textures[i])
-                vTexCoord@{i} = aTexCoord@{i};
+                vTexCoord@{i} = aTexCoord@{i}.xy;
                 @for(j in 0..2)
                     @if(o_clamp[i][j])
                         @if(j == 0)
@@ -61,6 +67,9 @@
                             vTexClampT@{i} = aTexClampT@{i};
                         @end
                     @end
+                @end
+                @if(o_layered[i])
+                    vTexLayer@{i} = aTexCoord@{i}.z;
                 @end
             @end
         @end
@@ -95,6 +104,9 @@
                     @end
                 @end
             @end
+            @if(o_layered[i])
+                @{attr} float vTexLayer@{i};
+            @end
         @end
     @end
 
@@ -109,8 +121,19 @@
         @end
     @end
 
-    @if(o_textures[0]) uniform sampler2D uTex0;
-    @if(o_textures[1]) uniform sampler2D uTex1;
+    @if(opengles)
+    precision lowp sampler2DArray;
+    @end
+
+    @for(i in 0..2)
+        @if(o_textures[i])
+            @if(o_layered[i])
+                uniform sampler2DArray uTex@{i};
+            @else
+                uniform sampler2D uTex@{i};
+            @end
+        @end
+    @end
 
     @if(o_masks[0]) uniform sampler2D uTexMask0;
     @if(o_masks[1]) uniform sampler2D uTexMask1;
@@ -170,6 +193,39 @@
     @end
         return @{texture}(tex, uv);
     }
+
+    @if(o_layered[0] || o_layered[1])
+    vec4 hookTextureLayer(in int id, sampler2DArray tex, in vec2 uv, in vec2 texSize, in float layer) {
+    @if(o_three_point_filtering)
+        if(texture_filtering[id] == @{FILTER_THREE_POINT}) {
+            vec2 offset = fract(uv*texSize - vec2(0.5));
+            offset -= step(1.0, offset.x + offset.y);
+            vec4 c0 = texture(tex, vec3(uv - offset / texSize, layer));
+            vec4 c1 = texture(tex, vec3(uv - vec2(offset.x - sign(offset.x), offset.y) / texSize, layer));
+            vec4 c2 = texture(tex, vec3(uv - vec2(offset.x, offset.y - sign(offset.y)) / texSize, layer));
+            return c0 + abs(offset.x)*(c1-c0) + abs(offset.y)*(c2-c0);
+        }
+    @end
+        return texture(tex, vec3(uv, layer));
+    }
+
+    @if(o_mip_lod)
+    vec4 hookTextureLayerLod(in int id, sampler2DArray tex, in vec2 uv, in vec2 texSize, in float layer, in float lod) {
+    @if(o_three_point_filtering)
+        if(texture_filtering[id] == @{FILTER_THREE_POINT}) {
+            vec2 size = max(floor(texSize / exp2(lod)), vec2(1.0));
+            vec2 offset = fract(uv*size - vec2(0.5));
+            offset -= step(1.0, offset.x + offset.y);
+            vec4 c0 = textureLod(tex, vec3(uv - offset / size, layer), lod);
+            vec4 c1 = textureLod(tex, vec3(uv - vec2(offset.x - sign(offset.x), offset.y) / size, layer), lod);
+            vec4 c2 = textureLod(tex, vec3(uv - vec2(offset.x, offset.y - sign(offset.y)) / size, layer), lod);
+            return c0 + abs(offset.x)*(c1-c0) + abs(offset.y)*(c2-c0);
+        }
+    @end
+        return textureLod(tex, vec3(uv, layer), lod);
+    }
+    @end
+    @end
 
     @if(o_mip_lod)
     vec4 filter3pointLod(in sampler2D tex, in vec2 texCoord, in vec2 texSize, in float lod) {
@@ -243,9 +299,17 @@
                 @end
 
                 @if(i == 0 && o_mip_lod)
-                    vec4 texVal0 = hookTextureLod(0, uTex0, vTexCoordAdj0, texSize0, lodTile0);
+                    @if(o_layered[0])
+                        vec4 texVal0 = hookTextureLayerLod(0, uTex0, vTexCoordAdj0, texSize0, vTexLayer0, lodTile0);
+                    @else
+                        vec4 texVal0 = hookTextureLod(0, uTex0, vTexCoordAdj0, texSize0, lodTile0);
+                    @end
                 @else
-                    vec4 texVal@{i} = hookTexture2D(@{i}, uTex@{i}, vTexCoordAdj@{i}, texSize@{i});
+                    @if(o_layered[i])
+                        vec4 texVal@{i} = hookTextureLayer(@{i}, uTex@{i}, vTexCoordAdj@{i}, texSize@{i}, vTexLayer@{i});
+                    @else
+                        vec4 texVal@{i} = hookTexture2D(@{i}, uTex@{i}, vTexCoordAdj@{i}, texSize@{i});
+                    @end
                 @end
 
                 @if(o_masks[i])
@@ -273,7 +337,11 @@
         @end
 
         @if(o_mip_lod)
-            vec4 texVal1 = hookTextureLod(0, uTex0, vTexCoordAdj0, texSize0, lodTile1);
+            @if(o_layered[0])
+                vec4 texVal1 = hookTextureLayerLod(0, uTex0, vTexCoordAdj0, texSize0, vTexLayer0, lodTile1);
+            @else
+                vec4 texVal1 = hookTextureLod(0, uTex0, vTexCoordAdj0, texSize0, lodTile1);
+            @end
         @end
 
         @if(o_alpha) 

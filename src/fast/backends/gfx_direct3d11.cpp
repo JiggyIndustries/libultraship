@@ -483,8 +483,9 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
     };
     for (UINT i = 0; i < 2; i++) {
         if (cc_features.usedTextures[i]) {
+            DXGI_FORMAT format = cc_features.layered[i] ? DXGI_FORMAT_R32G32B32_FLOAT : DXGI_FORMAT_R32G32_FLOAT;
             ied[ied_index++] = {
-                "TEXCOORD", i, DXGI_FORMAT_R32G32_FLOAT, 0, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0
+                "TEXCOORD", i, format, 0, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0
             };
             if (cc_features.clamp[i][0]) {
                 ied[ied_index++] = { "TEXCLAMPS",
@@ -593,12 +594,76 @@ void GfxRenderingAPIDX11::SelectTexture(int tile, uint32_t texture_id) {
     mCurrentTextureIds[tile] = texture_id;
 }
 
+void GfxRenderingAPIDX11::SelectLayeredTexture(int tile, uint32_t texture_id, bool linear_filter, uint32_t cms,
+                                               uint32_t cmt) {
+    TextureData& texture = mTextures[texture_id];
+    texture.layered = true;
+    texture.array_kind.linear_filter = linear_filter;
+    texture.array_kind.cms = cms;
+    texture.array_kind.cmt = cmt;
+    SelectTexture(tile, texture_id);
+    SetSamplerParameters(tile, linear_filter, cms, cmt);
+}
+
+bool GfxRenderingAPIDX11::SharesTextureArray(uint32_t texture_id, uint32_t other_id) const {
+    return mTextures[texture_id].place.SharesArray(mTextures[other_id].place);
+}
+
+uint32_t GfxRenderingAPIDX11::GetTextureLayer(uint32_t texture_id) const {
+    return mTextures[texture_id].place.layer;
+}
+
 static D3D11_TEXTURE_ADDRESS_MODE gfx_cm_to_d3d11(uint32_t val) {
     // TODO: handle G_TX_MIRROR | G_TX_CLAMP
     if (val & G_TX_CLAMP) {
         return D3D11_TEXTURE_ADDRESS_CLAMP;
     }
     return (val & G_TX_MIRROR) ? D3D11_TEXTURE_ADDRESS_MIRROR : D3D11_TEXTURE_ADDRESS_WRAP;
+}
+
+TextureArrayD3D11 GfxRenderingAPIDX11::CreateTextureArray(const TextureArrayKind& kind, uint32_t layers) {
+    D3D11_TEXTURE2D_DESC texture_desc;
+    ZeroMemory(&texture_desc, sizeof(D3D11_TEXTURE2D_DESC));
+    texture_desc.Width = kind.width;
+    texture_desc.Height = kind.height;
+    texture_desc.Usage = D3D11_USAGE_DEFAULT;
+    texture_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    texture_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    texture_desc.ArraySize = layers;
+    texture_desc.MipLevels = kind.levels;
+    texture_desc.SampleDesc.Count = 1;
+
+    // Spelled out, since the default view of an array with one layer is of a plain texture
+    D3D11_SHADER_RESOURCE_VIEW_DESC view_desc;
+    ZeroMemory(&view_desc, sizeof(D3D11_SHADER_RESOURCE_VIEW_DESC));
+    view_desc.Format = texture_desc.Format;
+    view_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    view_desc.Texture2DArray.MipLevels = kind.levels;
+    view_desc.Texture2DArray.ArraySize = layers;
+
+    TextureArrayD3D11 array;
+    ThrowIfFailed(mDevice->CreateTexture2D(&texture_desc, nullptr, array.texture.GetAddressOf()));
+    ThrowIfFailed(
+        mDevice->CreateShaderResourceView(array.texture.Get(), &view_desc, array.resource_view.GetAddressOf()));
+    return array;
+}
+
+void GfxRenderingAPIDX11::UploadLayer(const uint8_t* rgba32_buf, uint32_t width, uint32_t height, uint32_t level,
+                                      uint32_t levels) {
+    TextureData& texture = mTextures[mCurrentTextureIds[mCurrentTile]];
+    if (level == 0) {
+        texture.array_kind.width = texture.width = width;
+        texture.array_kind.height = texture.height = height;
+        texture.array_kind.levels = texture.mip_levels = levels;
+        const TextureArrayD3D11& array =
+            mTextureArrays.Place(texture.place, texture.array_kind, [this](const auto& kind, uint32_t layers) {
+                return CreateTextureArray(kind, layers);
+            });
+        texture.texture = array.texture;
+        texture.resource_view = array.resource_view;
+    }
+    mContext->UpdateSubresource(texture.texture.Get(), D3D11CalcSubresource(level, texture.place.layer, levels),
+                                nullptr, rgba32_buf, width * 4, 0);
 }
 
 void GfxRenderingAPIDX11::UploadTexture(const uint8_t* rgba32_buf, uint32_t width, uint32_t height) {
@@ -609,6 +674,10 @@ void GfxRenderingAPIDX11::UploadTexture(const uint8_t* rgba32_buf, uint32_t widt
     // Create texture
 
     TextureData* texture_data = &mTextures[mCurrentTextureIds[mCurrentTile]];
+    if (texture_data->layered) {
+        UploadLayer(rgba32_buf, width, height, 0, 1);
+        return;
+    }
     texture_data->width = width;
     texture_data->height = height;
 
@@ -648,6 +717,10 @@ void GfxRenderingAPIDX11::UploadTextureMip(const uint8_t* rgba32_buf, uint32_t w
     }
 
     TextureData* texture_data = &mTextures[mCurrentTextureIds[mCurrentTile]];
+    if (texture_data->layered) {
+        UploadLayer(rgba32_buf, width, height, level, totalLevels);
+        return;
+    }
     if (level == 0) {
         texture_data->width = width;
         texture_data->height = height;
@@ -1545,6 +1618,7 @@ std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures
         { "o_masks", M_ARRAY(cc_features.used_masks, bool, 2) },
         { "o_blend", M_ARRAY(cc_features.used_blend, bool, 2) },
         { "o_clamp", M_ARRAY(cc_features.clamp, bool, 2, 2) },
+        { "o_layered", M_ARRAY(cc_features.layered, bool, 2) },
         { "o_inputs", cc_features.numInputs },
         { "o_do_mix", M_ARRAY(cc_features.do_mix, bool, 2, 2) },
         { "o_do_single", M_ARRAY(cc_features.do_single, bool, 2, 2) },

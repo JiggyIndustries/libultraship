@@ -8,6 +8,7 @@
 #ifdef __APPLE__
 
 #include "gfx_rendering_api.h"
+#include "gfx_texture_arrays.h"
 #include "../interpreter.h"
 
 #include <imgui_impl_sdl2.h>
@@ -49,7 +50,7 @@ static size_t cantor(uint64_t a, uint64_t b) {
 }
 
 struct hash_pair_shader_ids {
-    size_t operator()(const std::pair<uint64_t, uint32_t>& p) const {
+    size_t operator()(const std::pair<uint64_t, uint64_t>& p) const {
         auto value1 = p.first;
         auto value2 = p.second;
         return cantor(value1, value2);
@@ -80,6 +81,9 @@ struct TextureDataMetal {
     uint32_t filtering;
     bool linear_filtering;
     uint32_t mip_levels;
+    bool layered; // in an array, so texture is the array
+    TextureArrayKind array_kind;
+    TextureLayer place;
 };
 
 struct FramebufferMetal {
@@ -157,6 +161,12 @@ class GfxRenderingAPIMetal final : public GfxRenderingAPI {
         return true;
     }
     void SetSamplerParameters(int sampler, bool linear_filter, uint32_t cms, uint32_t cmt) override;
+    bool SupportsTextureArrays() const override {
+        return true;
+    }
+    void SelectLayeredTexture(int tile, uint32_t textureId, bool linear_filter, uint32_t cms, uint32_t cmt) override;
+    bool SharesTextureArray(uint32_t textureId, uint32_t otherId) const override;
+    uint32_t GetTextureLayer(uint32_t textureId) const override;
     void SetDepthTestAndMask(bool depth_test, bool z_upd) override;
     void SetCurrentPrimDepth(float depth) override;
     void SetZmodeDecal(bool decal) override;
@@ -199,6 +209,8 @@ class GfxRenderingAPIMetal final : public GfxRenderingAPI {
     bool NonUniformThreadGroupSupported();
     void SetupScreenFramebuffer(uint32_t width, uint32_t height);
     MTL::SamplerState* GetSamplerState(bool linear_filter, uint32_t cms, uint32_t cmt);
+    void UploadLayer(const uint8_t* rgba32Buf, uint32_t width, uint32_t height, uint32_t level, uint32_t levels);
+    MTL::Texture* CreateTextureArray(const TextureArrayKind& kind, uint32_t layers);
     // Elements that only need to be setup once
     SDL_Renderer* mRenderer;
     CA::MetalLayer* mLayer; // CA::MetalLayer*
@@ -208,13 +220,14 @@ class GfxRenderingAPIMetal final : public GfxRenderingAPI {
 
     int mCurrentVertexBufferPoolIndex = 0;
     MTL::Buffer* mVertexBufferPool[kMaxVertexBufferPoolSize];
-    std::unordered_map<std::pair<uint64_t, uint32_t>, struct ShaderProgramMetal, hash_pair_shader_ids>
+    std::unordered_map<std::pair<uint64_t, uint64_t>, struct ShaderProgramMetal, hash_pair_shader_ids>
         mShaderProgramPool;
 
     MTL::DepthStencilState* mDepthStencilStates[2][2][2] = {}; // [test][mask][decal]
     MTL::SamplerState* mSamplerStates[2][4][4] = {};           // [linear][cms][cmt]
 
     std::vector<struct TextureDataMetal> mTextures;
+    TextureArrays<MTL::Texture*> mTextureArrays;
     std::vector<FramebufferMetal> mFramebuffers;
     FrameUniforms mFrameUniforms;
     CoordUniforms mCoordUniforms;

@@ -343,12 +343,65 @@ void GfxRenderingAPIMetal::SelectTexture(int tile, uint32_t texture_id) {
     mCurrentTextureIds[tile] = texture_id;
 }
 
+void GfxRenderingAPIMetal::SelectLayeredTexture(int tile, uint32_t texture_id, bool linear_filter, uint32_t cms,
+                                                uint32_t cmt) {
+    TextureDataMetal& texture = mTextures[texture_id];
+    texture.layered = true;
+    texture.array_kind.linear_filter = linear_filter;
+    texture.array_kind.cms = cms;
+    texture.array_kind.cmt = cmt;
+    SelectTexture(tile, texture_id);
+    SetSamplerParameters(tile, linear_filter, cms, cmt);
+}
+
+bool GfxRenderingAPIMetal::SharesTextureArray(uint32_t texture_id, uint32_t other_id) const {
+    return mTextures[texture_id].place.SharesArray(mTextures[other_id].place);
+}
+
+uint32_t GfxRenderingAPIMetal::GetTextureLayer(uint32_t texture_id) const {
+    return mTextures[texture_id].place.layer;
+}
+
+MTL::Texture* GfxRenderingAPIMetal::CreateTextureArray(const TextureArrayKind& kind, uint32_t layers) {
+    MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::alloc()->init();
+    descriptor->setTextureType(MTL::TextureType2DArray);
+    descriptor->setPixelFormat(MTL::PixelFormatRGBA8Unorm);
+    descriptor->setWidth(kind.width);
+    descriptor->setHeight(kind.height);
+    descriptor->setArrayLength(layers);
+    descriptor->setMipmapLevelCount(kind.levels);
+    descriptor->setStorageMode(MTL::StorageModeShared);
+    MTL::Texture* array = mDevice->newTexture(descriptor);
+    descriptor->release();
+    return array;
+}
+
+void GfxRenderingAPIMetal::UploadLayer(const uint8_t* rgba32_buf, uint32_t width, uint32_t height, uint32_t level,
+                                       uint32_t levels) {
+    TextureDataMetal& texture = mTextures[mCurrentTextureIds[mCurrentTile]];
+    if (level == 0) {
+        texture.array_kind.width = width;
+        texture.array_kind.height = height;
+        texture.array_kind.levels = texture.mip_levels = levels;
+        texture.texture =
+            mTextureArrays.Place(texture.place, texture.array_kind, [this](const auto& kind, uint32_t layers) {
+                return CreateTextureArray(kind, layers);
+            });
+    }
+    texture.texture->replaceRegion(MTL::Region::Make2D(0, 0, width, height), level, texture.place.layer, rgba32_buf,
+                                   width * 4, 0);
+}
+
 void GfxRenderingAPIMetal::UploadTexture(const uint8_t* rgba32_buf, uint32_t width, uint32_t height) {
     if (width == 0 || height == 0) {
         return;
     }
 
     TextureDataMetal* texture_data = &mTextures[mCurrentTextureIds[mCurrentTile]];
+    if (texture_data->layered) {
+        UploadLayer(rgba32_buf, width, height, 0, 1);
+        return;
+    }
 
     NS::AutoreleasePool* autorelease_pool = NS::AutoreleasePool::alloc()->init();
 
@@ -385,6 +438,10 @@ void GfxRenderingAPIMetal::UploadTextureMip(const uint8_t* rgba32_buf, uint32_t 
     }
 
     TextureDataMetal* texture_data = &mTextures[mCurrentTextureIds[mCurrentTile]];
+    if (texture_data->layered) {
+        UploadLayer(rgba32_buf, width, height, level, totalLevels);
+        return;
+    }
 
     NS::AutoreleasePool* autorelease_pool = NS::AutoreleasePool::alloc()->init();
 

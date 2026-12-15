@@ -2,6 +2,7 @@
 #pragma once
 
 #include "gfx_rendering_api.h"
+#include "gfx_texture_arrays.h"
 #include "../interpreter.h"
 
 #ifdef _MSC_VER
@@ -63,6 +64,10 @@ struct TextureInfo {
     uint16_t height;
     uint16_t filtering;
     uint8_t mip_levels;
+    bool layered; // bound through array, not by its id
+    TextureArrayKind array_kind;
+    TextureLayer place;
+    GLuint array;
 };
 
 class GfxRenderingAPIOGL final : public GfxRenderingAPI {
@@ -86,6 +91,12 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
         return true;
     }
     void SetSamplerParameters(int sampler, bool linear_filter, uint32_t cms, uint32_t cmt) override;
+    bool SupportsTextureArrays() const override {
+        return mSupportsTextureArrays;
+    }
+    void SelectLayeredTexture(int tile, uint32_t textureId, bool linear_filter, uint32_t cms, uint32_t cmt) override;
+    bool SharesTextureArray(uint32_t textureId, uint32_t otherId) const override;
+    uint32_t GetTextureLayer(uint32_t textureId) const override;
     void SetDepthTestAndMask(bool depth_test, bool z_upd) override;
     void SetCurrentPrimDepth(float depth) override;
     void SetZmodeDecal(bool decal) override;
@@ -124,17 +135,25 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     void SetUniforms(ShaderProgram* prg) const;
     std::string BuildFsShader(const CCFeatures& cc_features);
     void SetPerDrawUniforms();
+    void ActivateTextureUnit(int tile);
+    GLint MinFilter(bool linear_filter, uint32_t levels) const;
+    void BindTextureArray(int tile, GLuint array);
+    void UploadLayer(const uint8_t* rgba32Buf, uint32_t width, uint32_t height, uint32_t level, uint32_t levels);
+    GLuint CreateTextureArray(const TextureArrayKind& kind, uint32_t layers);
     size_t StreamVertices(const float* vertices, size_t count, size_t stride);
 
     std::vector<TextureInfo> textures;
     GLuint mCurrentTextureIds[SHADER_MAX_TEXTURES] = {};
     GLuint mLastBoundTextures[SHADER_MAX_TEXTURES] = {};
+    TextureArrays<GLuint> mTextureArrays;
+    GLuint mLastBoundArrays[2] = {};
+    bool mSupportsTextureArrays = false;
     uint8_t mCurrentTile;
     int8_t mLastActiveTexture = -1;
     int8_t mLastBlendEnabled = -1;
     int8_t mLastScissorEnabled = -1;
 
-    std::map<std::pair<uint64_t, uint32_t>, ShaderProgram> mShaderProgramPool;
+    std::map<std::pair<uint64_t, uint64_t>, ShaderProgram> mShaderProgramPool;
     ShaderProgram* mCurrentShaderProgram;
     ShaderProgram* mLastLoadedShader = nullptr;
 
