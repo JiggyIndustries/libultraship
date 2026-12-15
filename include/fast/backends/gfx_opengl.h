@@ -96,7 +96,7 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
         return mSupportsTextureArrays;
     }
     void SelectLayeredTexture(int tile, uint32_t textureId, bool linear_filter, uint32_t cms, uint32_t cmt) override;
-    bool SharesTextureArray(uint32_t textureId, uint32_t otherId) const override;
+    int32_t GetTextureArray(uint32_t textureId) const override;
     uint32_t GetTextureLayer(uint32_t textureId) const override;
     void SetDepthTestAndMask(bool depth_test, bool z_upd) override;
     void SetCurrentPrimDepth(float depth) override;

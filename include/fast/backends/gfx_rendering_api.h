@@ -57,8 +57,8 @@ class GfxRenderingAPI {
     }
     virtual void SelectLayeredTexture(int tile, uint32_t textureId, bool linear_filter, uint32_t cms, uint32_t cmt) {
     }
-    virtual bool SharesTextureArray(uint32_t textureId, uint32_t otherId) const {
-        return false;
+    virtual int32_t GetTextureArray(uint32_t textureId) const {
+        return -1;
     }
     virtual uint32_t GetTextureLayer(uint32_t textureId) const {
         return 0;

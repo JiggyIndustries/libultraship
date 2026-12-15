@@ -354,8 +354,8 @@ void GfxRenderingAPIMetal::SelectLayeredTexture(int tile, uint32_t texture_id, b
     SetSamplerParameters(tile, linear_filter, cms, cmt);
 }
 
-bool GfxRenderingAPIMetal::SharesTextureArray(uint32_t texture_id, uint32_t other_id) const {
-    return mTextures[texture_id].place.SharesArray(mTextures[other_id].place);
+int32_t GfxRenderingAPIMetal::GetTextureArray(uint32_t texture_id) const {
+    return mTextures[texture_id].place.array;
 }
 
 uint32_t GfxRenderingAPIMetal::GetTextureLayer(uint32_t texture_id) const {

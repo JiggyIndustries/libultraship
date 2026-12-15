@@ -116,13 +116,11 @@ constexpr size_t MAX_TRI_BUFFER = 256;
 Interpreter::Interpreter() {
     mRsp = new RSP();
     mRdp = new RDP();
-    mBufVbo = new float[MAX_TRI_BUFFER * (32 * 3) + 4]; // EmitTriangle copies in fours
 }
 
 Interpreter::~Interpreter() {
     delete mRsp;
     delete mRdp;
-    delete[] mBufVbo;
 }
 
 static Interpreter* mInstance;
@@ -135,12 +133,71 @@ void GfxSetInstance(std::shared_ptr<Interpreter> gfx) {
 static constexpr float N64_PRIM_DEPTH_MAX = 32767.0f;
 
 void Interpreter::Flush() {
-    if (mBufVboLen > 0) {
-        mRapi->SetCurrentPrimDepth((float)mRdp->prim_depth / N64_PRIM_DEPTH_MAX);
-        mRapi->DrawTriangles(mBufVbo, mBufVboLen, mBufVboNumTris);
-        mBufVboLen = 0;
-        mBufVboNumTris = 0;
+    for (int i = 0; i < mNumBatches; i++) {
+        DrawBatch(mBatches[i]);
     }
+    mNumBatches = 0;
+    mDrawSetupDirty = true;
+}
+
+void Interpreter::DrawBatch(TriangleBatch& batch) {
+    if (batch.numTris == 0) {
+        return;
+    }
+    const BatchState& state = batch.state;
+    if (state.prg != mRenderingState.mShaderProgram) {
+        mRapi->UnloadShader(mRenderingState.mShaderProgram);
+        mRapi->LoadShader(state.prg);
+        mRenderingState.mShaderProgram = state.prg;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (state.textures[i] != NO_TEXTURE) {
+            mRapi->SelectTexture(i, state.textures[i]);
+        }
+    }
+    if (state.alpha_blend != mRenderingState.alpha_blend) {
+        mRapi->SetUseAlpha(state.alpha_blend);
+        mRenderingState.alpha_blend = state.alpha_blend;
+    }
+    if (state.lodMax != 0.0f &&
+        (state.lodMax != mLodMax || memcmp(state.lodParams, mLodParams, sizeof(mLodParams)) != 0)) {
+        mLodMax = state.lodMax;
+        memcpy(mLodParams, state.lodParams, sizeof(mLodParams));
+        mRapi->SetCurrentLod(mLodParams, mLodMax);
+    }
+    mRapi->SetCurrentPrimDepth((float)mRdp->prim_depth / N64_PRIM_DEPTH_MAX);
+    mRapi->DrawTriangles(batch.vertices.get(), batch.numFloats, batch.numTris);
+    batch.numFloats = batch.numTris = 0;
+}
+
+// Batches that can be drawn in any order stay open side by side. Any other draws them first.
+void Interpreter::SelectBatch(const BatchState& state, bool anyOrder) {
+    const auto fits = [&state](const BatchState& other) {
+        return other.prg == state.prg && other.bindings[0] == state.bindings[0] &&
+               other.bindings[1] == state.bindings[1] && other.alpha_blend == state.alpha_blend &&
+               other.lodMax == state.lodMax && memcmp(other.lodParams, state.lodParams, sizeof(state.lodParams)) == 0;
+    };
+    if (mNumBatches > 0 && anyOrder == mBatchesAnyOrder) {
+        if (fits(mBatches[mBatch].state)) {
+            return;
+        }
+        for (int i = 0; anyOrder && i < mNumBatches; i++) {
+            if (fits(mBatches[i].state)) {
+                mBatch = i;
+                return;
+            }
+        }
+    }
+    if (!anyOrder || !mBatchesAnyOrder || mNumBatches == MAX_BATCHES) {
+        Flush();
+    }
+    mBatchesAnyOrder = anyOrder;
+    mBatch = mNumBatches++;
+    TriangleBatch& batch = mBatches[mBatch];
+    if (batch.vertices == nullptr) {
+        batch.vertices = std::make_unique<float[]>(MAX_TRI_BUFFER * (32 * 3) + 4); // EmitTriangle copies in fours
+    }
+    batch.state = state;
 }
 
 ShaderProgram* Interpreter::LookupOrCreateShaderProgram(uint64_t id0, uint64_t id1) {
@@ -525,23 +582,20 @@ bool Interpreter::TextureCacheLookup(int i, const TextureCacheKey& key) {
     TextureCacheNode** n = &mRenderingState.mTextures[i];
 
     if (it != mTextureCache.map.end()) {
-        if (*n != &*it || mTextureUnitStale[i]) {
-            // Two textures in one array differ by the layer their vertices carry
-            if (mTextureUnitStale[i] || *n == nullptr ||
-                !mRapi->SharesTextureArray((*n)->second.texture_id, it->second.texture_id)) {
+        // DrawBatch selects the first two
+        if (i >= SHADER_FIRST_MASK_TEXTURE) {
+            if (*n != &*it) {
                 Flush();
             }
             mRapi->SelectTexture(i, it->second.texture_id);
-            *n = &*it;
-            mTextureUnitStale[i] = false;
         }
+        *n = &*it;
         mTextureCache.lru.splice(mTextureCache.lru.end(), mTextureCache.lru,
                                  it->second.lru_location); // move to back
         return true;
     }
 
     Flush();
-    mTextureUnitStale[i] = false;
     if (mTextureCache.map.size() >= TEXTURE_CACHE_MAX_SIZE) {
         // Remove the texture that was least recently used
         it = mTextureCache.lru.front().it;
@@ -1590,7 +1644,7 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
         if (fbIt != mFbTextures.end()) {
             Flush();
             mRapi->SelectTextureFb(FrameBufferToSample(fbIt->second));
-            mTextureUnitStale[0] = mTextureFbBound = true;
+            mTextureFbBound = true;
             mRdp->textures_changed[i] = false;
             return;
         }
@@ -1598,7 +1652,7 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
         if (mRdp->loaded_texture[tmemIdex].fb_tile) {
             Flush();
             mRapi->SelectTextureFb(FrameBufferToSample(mRdp->loaded_texture[tmemIdex].fb_id));
-            mTextureUnitStale[0] = mTextureFbBound = true;
+            mTextureFbBound = true;
             mRdp->textures_changed[i] = false;
             return;
         }
@@ -2165,8 +2219,8 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
 
     EmitTriangle(v_arr);
 
-    if (++mBufVboNumTris == MAX_TRI_BUFFER) {
-        Flush();
+    if (++mBatches[mBatch].numTris == MAX_TRI_BUFFER) {
+        DrawBatch(mBatches[mBatch]);
     }
 }
 
@@ -2489,6 +2543,9 @@ void Interpreter::UpdateDrawSetup(bool is_rect) {
                     mRapi->SetSamplerParameters(SHADER_FIRST_REPLACEMENT_TEXTURE + i, linear_filter, cms, cmt);
                 }
 
+                if (!(i == 0 && mTextureFbBound)) {
+                    mRapi->SelectTexture(i, mRenderingState.mTextures[i]->second.texture_id);
+                }
                 mRapi->SetSamplerParameters(i, linear_filter, cms, cmt);
                 mRenderingState.mTextures[i]->second.linear_filter = linear_filter;
                 mRenderingState.mTextures[i]->second.cms = cms;
@@ -2504,33 +2561,40 @@ void Interpreter::UpdateDrawSetup(bool is_rect) {
             LookupOrCreateShaderProgram(comb->shader_id0, comb->shader_id1 | tm * SHADER_OPT(TEXEL0_CLAMP_S) |
                                                               layered * SHADER_OPT(TEXEL0_LAYERED));
     }
-    if (prg != mRenderingState.mShaderProgram) {
-        Flush();
-        mRapi->UnloadShader(mRenderingState.mShaderProgram);
-        mRapi->LoadShader(prg);
-        mRenderingState.mShaderProgram = prg;
-    }
-    if (use_alpha != mRenderingState.alpha_blend) {
-        Flush();
-        mRapi->SetUseAlpha(use_alpha);
-        mRenderingState.alpha_blend = use_alpha;
-    }
     if (alpha_threshold && alpha_threshold_value != mAlphaThreshold) {
         Flush();
         mAlphaThreshold = alpha_threshold_value;
         mRapi->SetCurrentAlphaThreshold(mAlphaThreshold);
     }
-    if (mipExtraLevels > 0) {
-        // LOD per framebuffer pixel
-        const float lodParams[4] = { (float)tex_width[0], (float)tex_height[0], mRdp->prim_lod_min / 256.0f,
-                                     (float)((mRdp->other_mode_h >> G_MDSFT_TEXTDETAIL) & 3) };
-        if (memcmp(lodParams, mLodParams, sizeof(lodParams)) != 0 || mipExtraLevels != mLodMax) {
-            Flush();
-            memcpy(mLodParams, lodParams, sizeof(lodParams));
-            mLodMax = mipExtraLevels;
-            mRapi->SetCurrentLod(mLodParams, mLodMax);
+
+    BatchState batch = { prg, { NO_TEXTURE, NO_TEXTURE }, { NO_TEXTURE, NO_TEXTURE }, use_alpha, {}, 0.0f };
+    bool anyOrder = true;
+    for (int i = 0; i < 2; i++) {
+        if (!comb->usedTextures[i]) {
+            continue;
+        }
+        if (mRenderingState.mTextures[i] == nullptr || (i == 0 && mTextureFbBound)) {
+            anyOrder = false; // samples what the slot holds by then
+        } else {
+            const uint32_t id = mRenderingState.mTextures[i]->second.texture_id;
+            batch.textures[i] = id;
+            batch.bindings[i] = layered & (1 << i) ? LAYERED_BINDING | mRapi->GetTextureArray(id) : id;
         }
     }
+    if (mipExtraLevels > 0) {
+        // LOD per framebuffer pixel
+        batch.lodParams[0] = (float)tex_width[0];
+        batch.lodParams[1] = (float)tex_height[0];
+        batch.lodParams[2] = mRdp->prim_lod_min / 256.0f;
+        batch.lodParams[3] = (float)((mRdp->other_mode_h >> G_MDSFT_TEXTDETAIL) & 3);
+        batch.lodMax = mipExtraLevels;
+    }
+    // Solid or absent pixels that are tested and written come out the same in any order, but for two at one depth
+    anyOrder = anyOrder && (!use_alpha || texture_edge) && depth_test && depth_mask && !zmode_decal &&
+               !use_prim_depth && !use_noise && !invisible && !is_rect && mShaderStack.empty() &&
+               !mRdp->loaded_texture[0].masked && !mRdp->loaded_texture[1].masked && !mRdp->loaded_texture[0].blended &&
+               !mRdp->loaded_texture[1].blended;
+    SelectBatch(batch, anyOrder);
 
     uint8_t numInputs;
     bool usedTextures[2];
@@ -2690,7 +2754,8 @@ void Interpreter::EmitTriangle(LoadedVertex* const v_arr[3]) {
         }
     }
 
-    float* out = mBufVbo + mBufVboLen;
+    TriangleBatch& batch = mBatches[mBatch];
+    float* out = batch.vertices.get() + batch.numFloats;
     for (int i = 0; i < 3; i++, out += d.numFloats) {
         const LoadedVertex& v = *v_arr[i];
         // In fours, which can run past this vertex into the next one or the buffer's spare end
@@ -2722,7 +2787,7 @@ void Interpreter::EmitTriangle(LoadedVertex* const v_arr[3]) {
             }
         }
     }
-    mBufVboLen += 3 * d.numFloats;
+    batch.numFloats += 3 * d.numFloats;
 }
 
 void Interpreter::GfxSpGeometryMode(uint32_t clear, uint32_t set) {
@@ -4782,7 +4847,7 @@ bool gfx_set_timg_fb_handler_custom(F3DGfx** cmd0) {
 
     gfx->Flush();
     gfx->mRapi->SelectTextureFb((uint32_t)cmd->words.w1);
-    gfx->mTextureUnitStale[0] = gfx->mTextureFbBound = true;
+    gfx->mTextureFbBound = true;
     gfx->mTextureFbSelected = true;
     gfx->mRdp->textures_changed[0] = false;
     gfx->mRdp->textures_changed[1] = false;
@@ -5778,7 +5843,6 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
     mRdp->viewport_or_scissor_changed = true;
     mRenderingState.viewport = {};
     mRenderingState.scissor = {};
-    std::fill(std::begin(mTextureUnitStale), std::end(mTextureUnitStale), true);
     mDrawSetupDirty = true;
 
     auto dbg = mGfxDebugger;

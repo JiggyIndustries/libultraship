@@ -18,10 +18,6 @@ struct TextureArrayKind {
 struct TextureLayer {
     int32_t array = -1; // until the texture is uploaded
     uint32_t layer = 0;
-
-    bool SharesArray(const TextureLayer& other) const {
-        return array >= 0 && array == other.array;
-    }
 };
 
 // Array is the backend's texture object.

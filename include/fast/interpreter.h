@@ -143,6 +143,9 @@ class GfxRenderingAPI;
 class GfxWindowBackend;
 
 constexpr size_t MAX_SEGMENT_POINTERS = 16;
+constexpr int MAX_BATCHES = 32;
+constexpr uint32_t NO_TEXTURE = UINT32_MAX;
+constexpr uint32_t LAYERED_BINDING = 0x80000000;
 constexpr size_t SHADER_ID_SHIFT = static_cast<size_t>(ShaderOpts::PRISM_SHADER);
 constexpr int16_t ShaderIdUnmask(uint64_t id) {
     return (id >> SHADER_ID_SHIFT) & 0xFFFF;
@@ -426,6 +429,21 @@ struct DrawSetup {
     float vertex[40];
 };
 
+struct BatchState {
+    struct ShaderProgram* prg;
+    uint32_t bindings[2]; // the array a slot's texture is in, or the texture's id
+    uint32_t textures[2]; // ids, or NO_TEXTURE to leave what the slot has
+    bool alpha_blend;
+    float lodParams[4];
+    float lodMax; // 0 without mipmaps
+};
+
+struct TriangleBatch {
+    BatchState state;
+    std::unique_ptr<float[]> vertices;
+    size_t numFloats, numTris;
+};
+
 struct FBInfo {
     uint32_t orig_width, orig_height;       // Original shape
     uint32_t applied_width, applied_height; // Up-scaled for the viewport
@@ -527,6 +545,8 @@ class Interpreter {
     void GfxSpTri1(uint8_t vtx1Idx, uint8_t vtx2Idx, uint8_t vtx3Idx, bool isRect);
     void UpdateDrawSetup(bool isRect);
     void EmitTriangle(LoadedVertex* const vertices[3]);
+    void SelectBatch(const BatchState& state, bool anyOrder);
+    void DrawBatch(TriangleBatch& batch);
     bool CanLayerTexture(int slot, uint32_t tile) const;
     void GfxSpGeometryMode(uint32_t clear, uint32_t set);
     void GfxSpExtraGeometryMode(uint32_t clear, uint32_t set);
@@ -599,8 +619,7 @@ class Interpreter {
     bool mTextureFbSelected = false; // Slot 0 holds a framebuffer's texture (gDPSetTextureImageFB), not mTextures[0]'s
     DrawSetup mDraw{};
     bool mDrawSetupDirty = true;
-    bool mTextureUnitStale[SHADER_MAX_TEXTURES]{}; // May not have mRenderingState.mTextures[i] bound
-    bool mTextureFbBound = false;                  // Slot 0 samples a framebuffer, selected either way
+    bool mTextureFbBound = false; // Slot 0 samples a framebuffer, selected either way
     TextureArraySampler mImportSampler{};
     uint32_t mImportTile = 0;
     std::vector<uint8_t> mMipDecodeBuffer;
@@ -628,9 +647,10 @@ class Interpreter {
 
     unsigned int mMsaaLevel = 1;
     bool mDroppedFrame{};
-    float* mBufVbo; // 3 vertices in a triangle and 32 floats per vtx
-    size_t mBufVboLen{};
-    size_t mBufVboNumTris{};
+    TriangleBatch mBatches[MAX_BATCHES]{}; // [0, mNumBatches) are open, and triangles go to mBatch
+    int mNumBatches{};
+    int mBatch{};
+    bool mBatchesAnyOrder{};
     GfxWindowBackend* mWapi = nullptr;
     GfxRenderingAPI* mRapi = nullptr;
     std::shared_ptr<GfxDebugger> mGfxDebugger;

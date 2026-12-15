@@ -654,8 +654,8 @@ void GfxRenderingAPIOGL::SelectLayeredTexture(int tile, uint32_t texture_id, boo
     mCurrentTile = tile;
 }
 
-bool GfxRenderingAPIOGL::SharesTextureArray(uint32_t texture_id, uint32_t other_id) const {
-    return textures[texture_id].place.SharesArray(textures[other_id].place);
+int32_t GfxRenderingAPIOGL::GetTextureArray(uint32_t texture_id) const {
+    return textures[texture_id].place.array;
 }
 
 uint32_t GfxRenderingAPIOGL::GetTextureLayer(uint32_t texture_id) const {
