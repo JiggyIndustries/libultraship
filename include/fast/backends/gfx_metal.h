@@ -20,6 +20,7 @@ static constexpr size_t MAX_PIXEL_DEPTH_COORDS = 1024;
 namespace MTL {
 class Texture;
 class SamplerState;
+class DepthStencilState;
 class CommandBuffer;
 class RenderPassDescriptor;
 class RenderCommandEncoder;
@@ -197,6 +198,7 @@ class GfxRenderingAPIMetal final : public GfxRenderingAPI {
   private:
     bool NonUniformThreadGroupSupported();
     void SetupScreenFramebuffer(uint32_t width, uint32_t height);
+    MTL::SamplerState* GetSamplerState(bool linear_filter, uint32_t cms, uint32_t cmt);
     // Elements that only need to be setup once
     SDL_Renderer* mRenderer;
     CA::MetalLayer* mLayer; // CA::MetalLayer*
@@ -209,11 +211,14 @@ class GfxRenderingAPIMetal final : public GfxRenderingAPI {
     std::unordered_map<std::pair<uint64_t, uint32_t>, struct ShaderProgramMetal, hash_pair_shader_ids>
         mShaderProgramPool;
 
+    MTL::DepthStencilState* mDepthStencilStates[2][2][2] = {}; // [test][mask][decal]
+    MTL::SamplerState* mSamplerStates[2][4][4] = {};           // [linear][cms][cmt]
+
     std::vector<struct TextureDataMetal> mTextures;
     std::vector<FramebufferMetal> mFramebuffers;
     FrameUniforms mFrameUniforms;
     CoordUniforms mCoordUniforms;
-    DrawUniforms mDrawUniforms;
+    DrawUniforms mDrawUniforms{};
     MTL::Buffer* mFrameUniformBuffer;
 
     uint32_t mMsaaNumQualityLevels[METAL_MAX_MULTISAMPLE_SAMPLE_COUNT];

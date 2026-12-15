@@ -140,6 +140,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
   private:
     void CreateDepthStencilObjects(uint32_t width, uint32_t height, uint32_t msaa_count, ID3D11DepthStencilView** view,
                                    ID3D11ShaderResourceView** srv);
+    ID3D11SamplerState* GetSamplerState(bool linear_filter, uint32_t cms, uint32_t cmt);
 
     HMODULE mDX11Module;
 
@@ -148,8 +149,10 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
 
     uint32_t mMsaaNumQualityLevels[D3D11_MAX_MULTISAMPLE_SAMPLE_COUNT];
 
-    Microsoft::WRL::ComPtr<ID3D11RasterizerState> mRasterizerState;
-    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> mDepthStencilState;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> mRasterizerStates[2];           // [decal]
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> mDepthStencilStates[2][2][2]; // [test][mask][decal]
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> mSamplerStates[2][4][4];           // [linear][cms][cmt]
+    float mDecalDepthBias = 0.0f;
     Microsoft::WRL::ComPtr<ID3D11Buffer> mVertexBuffer;
     UINT mVertexBufferOffset = 0;
     Microsoft::WRL::ComPtr<ID3D11Buffer> mPerFrameCb;
@@ -170,7 +173,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
 #endif
 
     PerFrameCB mPerFrameCbData;
-    PerDrawCB mPerDrawCbData;
+    PerDrawCB mPerDrawCbData{};
     PerPrimDepthCB mPerPrimDepthCbData;
 
     std::map<std::pair<uint64_t, uint32_t>, struct ShaderProgramD3D11> mShaderProgramPool;

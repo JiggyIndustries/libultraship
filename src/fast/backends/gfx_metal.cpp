@@ -414,22 +414,15 @@ void GfxRenderingAPIMetal::UploadTextureMip(const uint8_t* rgba32_buf, uint32_t 
     autorelease_pool->release();
 }
 
-void GfxRenderingAPIMetal::SetSamplerParameters(int tile, bool linear_filter, uint32_t cms, uint32_t cmt) {
-    TextureDataMetal* texture_data = &mTextures[mCurrentTextureIds[tile]];
-    texture_data->linear_filtering = linear_filter;
-    texture_data->filtering = !linear_filter ? FILTER_LINEAR : FILTER_THREE_POINT;
-
-    // This function is called twice per texture, the first one only to set default values.
-    // Maybe that could be skipped? Anyway, make sure to release the first default sampler
-    // state before setting the actual one.
-    if (texture_data->sampler != nullptr) {
-        texture_data->sampler->release();
+MTL::SamplerState* GfxRenderingAPIMetal::GetSamplerState(bool linear_filter, uint32_t cms, uint32_t cmt) {
+    const bool linear = linear_filter && mCurrentFilterMode == FILTER_LINEAR;
+    MTL::SamplerState*& sampler = mSamplerStates[linear][cms & 3][cmt & 3];
+    if (sampler != nullptr) {
+        return sampler;
     }
 
     MTL::SamplerDescriptor* sampler_descriptor = MTL::SamplerDescriptor::alloc()->init();
-    MTL::SamplerMinMagFilter filter = linear_filter && mCurrentFilterMode == FILTER_LINEAR
-                                          ? MTL::SamplerMinMagFilterLinear
-                                          : MTL::SamplerMinMagFilterNearest;
+    MTL::SamplerMinMagFilter filter = linear ? MTL::SamplerMinMagFilterLinear : MTL::SamplerMinMagFilterNearest;
     sampler_descriptor->setMinFilter(filter);
     sampler_descriptor->setMagFilter(filter);
     sampler_descriptor->setMipFilter(MTL::SamplerMipFilterNearest);
@@ -437,8 +430,16 @@ void GfxRenderingAPIMetal::SetSamplerParameters(int tile, bool linear_filter, ui
     sampler_descriptor->setTAddressMode(gfx_cm_to_metal(cmt));
     sampler_descriptor->setRAddressMode(MTL::SamplerAddressModeRepeat);
 
-    texture_data->sampler = mDevice->newSamplerState(sampler_descriptor);
+    sampler = mDevice->newSamplerState(sampler_descriptor);
     sampler_descriptor->release();
+    return sampler;
+}
+
+void GfxRenderingAPIMetal::SetSamplerParameters(int tile, bool linear_filter, uint32_t cms, uint32_t cmt) {
+    TextureDataMetal* texture_data = &mTextures[mCurrentTextureIds[tile]];
+    texture_data->linear_filtering = linear_filter;
+    texture_data->filtering = !linear_filter ? FILTER_LINEAR : FILTER_THREE_POINT;
+    texture_data->sampler = GetSamplerState(linear_filter, cms, cmt);
 }
 
 void GfxRenderingAPIMetal::SetDepthTestAndMask(bool depth_test, bool depth_mask) {
@@ -500,16 +501,17 @@ void GfxRenderingAPIMetal::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, si
         current_framebuffer.mLastDepthTest = mCurrentDepthTest;
         current_framebuffer.mLastDepthMask = mCurrentDepthMask;
 
-        MTL::DepthStencilDescriptor* depth_descriptor = MTL::DepthStencilDescriptor::alloc()->init();
-        depth_descriptor->setDepthWriteEnabled(mCurrentDepthMask);
-        depth_descriptor->setDepthCompareFunction(
-            mCurrentDepthTest ? (mCurrentZmodeDecal ? MTL::CompareFunctionLessEqual : MTL::CompareFunctionLess)
-                              : MTL::CompareFunctionAlways);
-
-        MTL::DepthStencilState* depth_stencil_state = mDevice->newDepthStencilState(depth_descriptor);
-        current_framebuffer.mCommandEncoder->setDepthStencilState(depth_stencil_state);
-
-        depth_descriptor->release();
+        MTL::DepthStencilState*& state = mDepthStencilStates[mCurrentDepthTest][mCurrentDepthMask][mCurrentZmodeDecal];
+        if (state == nullptr) {
+            MTL::DepthStencilDescriptor* depth_descriptor = MTL::DepthStencilDescriptor::alloc()->init();
+            depth_descriptor->setDepthWriteEnabled(mCurrentDepthMask);
+            depth_descriptor->setDepthCompareFunction(
+                mCurrentDepthTest ? (mCurrentZmodeDecal ? MTL::CompareFunctionLessEqual : MTL::CompareFunctionLess)
+                                  : MTL::CompareFunctionAlways);
+            state = mDevice->newDepthStencilState(depth_descriptor);
+            depth_descriptor->release();
+        }
+        current_framebuffer.mCommandEncoder->setDepthStencilState(state);
     }
 
     if (current_framebuffer.mLastZmodeDecal != mCurrentZmodeDecal) {
@@ -556,22 +558,20 @@ void GfxRenderingAPIMetal::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, si
 
     for (int i = 0; i < SHADER_MAX_TEXTURES; i++) {
         if (mShaderProgram->usedTextures[i]) {
-            if (current_framebuffer.mLastBoundTextures[i] != mTextures[mCurrentTextureIds[i]].texture) {
-                current_framebuffer.mLastBoundTextures[i] = mTextures[mCurrentTextureIds[i]].texture;
-                current_framebuffer.mCommandEncoder->setFragmentTexture(mTextures[mCurrentTextureIds[i]].texture, i);
-
-                if (current_framebuffer.mLastBoundSamplers[i] != mTextures[mCurrentTextureIds[i]].sampler) {
-                    current_framebuffer.mLastBoundSamplers[i] = mTextures[mCurrentTextureIds[i]].sampler;
-                    current_framebuffer.mCommandEncoder->setFragmentSamplerState(
-                        mTextures[mCurrentTextureIds[i]].sampler, i);
-                }
+            const TextureDataMetal& texture = mTextures[mCurrentTextureIds[i]];
+            if (current_framebuffer.mLastBoundTextures[i] != texture.texture) {
+                current_framebuffer.mLastBoundTextures[i] = texture.texture;
+                current_framebuffer.mCommandEncoder->setFragmentTexture(texture.texture, i);
             }
-        }
-
-        if (mCurrentFilterMode == FILTER_THREE_POINT) {
-            mDrawUniforms.textureFiltering[i] = mTextures[mCurrentTextureIds[i]].filtering;
-            mDrawUniforms.textureFiltering[i] = mTextures[mCurrentTextureIds[i]].filtering;
-            textures_changed = true;
+            if (current_framebuffer.mLastBoundSamplers[i] != texture.sampler) {
+                current_framebuffer.mLastBoundSamplers[i] = texture.sampler;
+                current_framebuffer.mCommandEncoder->setFragmentSamplerState(texture.sampler, i);
+            }
+            if (mCurrentFilterMode == FILTER_THREE_POINT &&
+                mDrawUniforms.textureFiltering[i] != (int)texture.filtering) {
+                mDrawUniforms.textureFiltering[i] = texture.filtering;
+                textures_changed = true;
+            }
         }
     }
 
