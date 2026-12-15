@@ -141,6 +141,8 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     void BindTextureArray(int tile, GLuint array);
     void UploadLayer(const uint8_t* rgba32Buf, uint32_t width, uint32_t height, uint32_t level, uint32_t levels);
     GLuint CreateTextureArray(const TextureArrayKind& kind, uint32_t layers);
+    void InitStream();
+    size_t NextStreamPart();
     size_t StreamVertices(const float* vertices, size_t count, size_t stride);
 
     std::vector<TextureInfo> textures;
@@ -159,7 +161,11 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     ShaderProgram* mLastLoadedShader = nullptr;
 
     GLuint mOpenglVbo = 0;
+    static constexpr int kStreamParts = 4;
     size_t mStreamAt = 0;
+    char* mStreamMap = nullptr; // null where the driver can't keep a buffer mapped
+    int mStreamPart = 0;
+    GLsync mStreamFences[kStreamParts] = {};
 #if defined(__APPLE__) || defined(USE_OPENGLES)
     GLuint mOpenglVao;
 #endif

@@ -28,8 +28,12 @@
 #include "fast/interpreter.h"
 #include "ship/config/ConsoleVariable.h"
 
+#ifndef APIENTRY // only Windows calls GL differently
+#define APIENTRY
+#endif
+
 namespace Fast {
-static constexpr size_t kStreamSize = 4 * 1024 * 1024; // a busy frame writes about 1 MB
+static constexpr size_t kStreamSize = 8 * 1024 * 1024; // a busy frame writes about 1 MB
 
 int GfxRenderingAPIOGL::GetMaxTextureSize() {
     GLint max_texture_size;
@@ -873,20 +877,63 @@ void GfxRenderingAPIOGL::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
 size_t GfxRenderingAPIOGL::StreamVertices(const float* vertices, size_t count, size_t stride) {
     const size_t strideBytes = stride * sizeof(float);
     const size_t bytes = count * sizeof(float);
-    size_t at = (mStreamAt + strideBytes - 1) / strideBytes * strideBytes;
-    if (at + bytes > kStreamSize) {
-        // Fresh storage: the GPU may still be reading the old
-        glBufferData(GL_ARRAY_BUFFER, kStreamSize, nullptr, GL_STREAM_DRAW);
-        at = 0;
-    }
-    void* to = glMapBufferRange(GL_ARRAY_BUFFER, at, bytes,
-                                GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
-    if (to != nullptr) {
-        memcpy(to, vertices, bytes);
-        glUnmapBuffer(GL_ARRAY_BUFFER);
+    const auto align = [strideBytes](size_t at) { return (at + strideBytes - 1) / strideBytes * strideBytes; };
+    size_t at = align(mStreamAt);
+    if (mStreamMap != nullptr) {
+        if (at + bytes > (mStreamPart + 1) * (kStreamSize / kStreamParts)) {
+            at = align(NextStreamPart());
+        }
+        memcpy(mStreamMap + at, vertices, bytes);
+    } else {
+        if (at + bytes > kStreamSize) {
+            // Fresh storage: the GPU may still be reading the old
+            glBufferData(GL_ARRAY_BUFFER, kStreamSize, nullptr, GL_STREAM_DRAW);
+            at = 0;
+        }
+        void* to = glMapBufferRange(GL_ARRAY_BUFFER, at, bytes,
+                                    GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
+        if (to != nullptr) {
+            memcpy(to, vertices, bytes);
+            glUnmapBuffer(GL_ARRAY_BUFFER);
+        }
     }
     mStreamAt = at + bytes;
     return at / strideBytes;
+}
+
+size_t GfxRenderingAPIOGL::NextStreamPart() {
+    mStreamFences[mStreamPart] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    mStreamPart = (mStreamPart + 1) % kStreamParts;
+    if (GLsync& fence = mStreamFences[mStreamPart]; fence != nullptr) {
+        while (glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000) == GL_TIMEOUT_EXPIRED) {}
+        glDeleteSync(fence);
+        fence = nullptr;
+    }
+    return mStreamPart * (kStreamSize / kStreamParts);
+}
+
+void GfxRenderingAPIOGL::InitStream() {
+    using BufferStorage = void(APIENTRY*)(GLenum, GLsizeiptr, const void*, GLbitfield);
+    BufferStorage bufferStorage = nullptr;
+    if (SDL_GL_ExtensionSupported("GL_ARB_buffer_storage")) {
+        bufferStorage = reinterpret_cast<BufferStorage>(SDL_GL_GetProcAddress("glBufferStorage"));
+    } else if (SDL_GL_ExtensionSupported("GL_EXT_buffer_storage")) {
+        bufferStorage = reinterpret_cast<BufferStorage>(SDL_GL_GetProcAddress("glBufferStorageEXT"));
+    }
+    if (bufferStorage != nullptr) {
+        constexpr GLbitfield kPersistent = 0x0040, kCoherent = 0x0080; // the same in ARB and EXT
+        constexpr GLbitfield kFlags = GL_MAP_WRITE_BIT | kPersistent | kCoherent;
+        bufferStorage(GL_ARRAY_BUFFER, kStreamSize, nullptr, kFlags);
+        mStreamMap = static_cast<char*>(glMapBufferRange(GL_ARRAY_BUFFER, 0, kStreamSize, kFlags));
+        if (mStreamMap != nullptr) {
+            return;
+        }
+        // The storage can't be replaced, so start again with a buffer that can be
+        glDeleteBuffers(1, &mOpenglVbo);
+        glGenBuffers(1, &mOpenglVbo);
+        glBindBuffer(GL_ARRAY_BUFFER, mOpenglVbo);
+    }
+    glBufferData(GL_ARRAY_BUFFER, kStreamSize, nullptr, GL_STREAM_DRAW);
 }
 
 void GfxRenderingAPIOGL::Init() {
@@ -896,7 +943,7 @@ void GfxRenderingAPIOGL::Init() {
 
     glGenBuffers(1, &mOpenglVbo);
     glBindBuffer(GL_ARRAY_BUFFER, mOpenglVbo);
-    glBufferData(GL_ARRAY_BUFFER, kStreamSize, nullptr, GL_STREAM_DRAW);
+    InitStream();
 
 #if defined(__APPLE__) || defined(USE_OPENGLES)
     glGenVertexArrays(1, &mOpenglVao);
