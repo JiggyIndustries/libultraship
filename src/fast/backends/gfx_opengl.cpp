@@ -28,6 +28,8 @@
 #include "ship/config/ConsoleVariable.h"
 
 namespace Fast {
+static constexpr size_t kStreamSize = 4 * 1024 * 1024; // a busy frame writes about 1 MB
+
 int GfxRenderingAPIOGL::GetMaxTextureSize() {
     GLint max_texture_size;
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_texture_size);
@@ -777,8 +779,29 @@ void GfxRenderingAPIOGL::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
     SetPerDrawUniforms();
 
     // printf("flushing %d tris\n", buf_vbo_num_tris);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(float) * buf_vbo_len, buf_vbo, GL_STREAM_DRAW);
-    glDrawArrays(GL_TRIANGLES, 0, 3 * buf_vbo_num_tris);
+    const size_t stride = buf_vbo_len / (3 * buf_vbo_num_tris);
+    glDrawArrays(GL_TRIANGLES, StreamVertices(buf_vbo, buf_vbo_len, stride), 3 * buf_vbo_num_tris);
+}
+
+// Returns the first vertex's index. The attributes point at the buffer's start, so a draw starts on a multiple of its
+// stride.
+size_t GfxRenderingAPIOGL::StreamVertices(const float* vertices, size_t count, size_t stride) {
+    const size_t strideBytes = stride * sizeof(float);
+    const size_t bytes = count * sizeof(float);
+    size_t at = (mStreamAt + strideBytes - 1) / strideBytes * strideBytes;
+    if (at + bytes > kStreamSize) {
+        // Fresh storage: the GPU may still be reading the old
+        glBufferData(GL_ARRAY_BUFFER, kStreamSize, nullptr, GL_STREAM_DRAW);
+        at = 0;
+    }
+    void* to = glMapBufferRange(GL_ARRAY_BUFFER, at, bytes,
+                                GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
+    if (to != nullptr) {
+        memcpy(to, vertices, bytes);
+        glUnmapBuffer(GL_ARRAY_BUFFER);
+    }
+    mStreamAt = at + bytes;
+    return at / strideBytes;
 }
 
 void GfxRenderingAPIOGL::Init() {
@@ -788,6 +811,7 @@ void GfxRenderingAPIOGL::Init() {
 
     glGenBuffers(1, &mOpenglVbo);
     glBindBuffer(GL_ARRAY_BUFFER, mOpenglVbo);
+    glBufferData(GL_ARRAY_BUFFER, kStreamSize, nullptr, GL_STREAM_DRAW);
 
 #if defined(__APPLE__) || defined(USE_OPENGLES)
     glGenVertexArrays(1, &mOpenglVao);
