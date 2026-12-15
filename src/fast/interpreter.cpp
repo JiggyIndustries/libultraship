@@ -2123,21 +2123,13 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     }
 
     const uint32_t cull_both = get_attr(CULL_BOTH);
-    const uint32_t cull_front = get_attr(CULL_FRONT);
-    const uint32_t cull_back = get_attr(CULL_BACK);
-
     if ((mRsp->geometry_mode & cull_both) != 0) {
-        float dx1 = v1->x / (v1->w) - v2->x / (v2->w);
-        float dy1 = v1->y / (v1->w) - v2->y / (v2->w);
-        float dx2 = v3->x / (v3->w) - v2->x / (v2->w);
-        float dy2 = v3->y / (v3->w) - v2->y / (v2->w);
-        float cross = dx1 * dy2 - dy1 * dx2;
-
-        if ((v1->w < 0) ^ (v2->w < 0) ^ (v3->w < 0)) {
-            // If one vertex lies behind the eye, negating cross will give the correct result.
-            // If all vertices lie behind the eye, the triangle will be rejected anyway.
-            cross = -cross;
-        }
+        const uint32_t cull_front = get_attr(CULL_FRONT);
+        const uint32_t cull_back = get_attr(CULL_BACK);
+        // The cross product of two screen-space sides, times all three w's. It needs no division and holds for a vertex
+        // behind the eye.
+        float cross = v1->x * (v3->y * v2->w - v2->y * v3->w) + v1->y * (v2->x * v3->w - v3->x * v2->w) +
+                      v1->w * (v3->x * v2->y - v2->x * v3->y);
 
         // G_EX_INVERT_CULLING is a LUS extension, not tied to a specific ucode,
         // so apply it regardless of the active microcode handler.
