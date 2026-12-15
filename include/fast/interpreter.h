@@ -384,6 +384,35 @@ struct RenderingState {
     TextureCacheNode* mTextures[SHADER_MAX_TEXTURES];
 };
 
+struct VertexAxis {
+    float scale, offset;                    // coordinate * scale + offset
+    float texels, origin, period, perTexel; // of a wrapping framebuffer tile. period is 0 without one
+};
+
+struct VertexUv {
+    uint8_t at;
+    VertexAxis u, v;
+};
+
+enum class ShadeSource : uint8_t { Vertex, Lod };
+
+struct VertexShade {
+    uint8_t at;
+    ShadeSource source;
+    bool alpha; // the color's alpha, not its rgb
+};
+
+// What UpdateDrawSetup works out for EmitTriangle. vertex has the floats every triangle shares.
+struct DrawSetup {
+    bool is_rect;
+    GfxClipParameters clip;
+    uint8_t numFloats, numUvs, numShades;
+    VertexUv uvs[2];
+    VertexShade shades[16];
+    float vertex[40];
+    const float* unit; // a byte as 0 to 1
+};
+
 struct FBInfo {
     uint32_t orig_width, orig_height;       // Original shape
     uint32_t applied_width, applied_height; // Up-scaled for the viewport
@@ -483,6 +512,8 @@ class Interpreter {
     void GfxSpVertex(size_t numVertices, size_t destIndex, const F3DVtx* vertices);
     void GfxSpModifyVertex(uint16_t vtxIdx, uint8_t where, uint32_t val);
     void GfxSpTri1(uint8_t vtx1Idx, uint8_t vtx2Idx, uint8_t vtx3Idx, bool isRect);
+    void UpdateDrawSetup(bool isRect);
+    void EmitTriangle(LoadedVertex* const vertices[3]);
     void GfxSpGeometryMode(uint32_t clear, uint32_t set);
     void GfxSpExtraGeometryMode(uint32_t clear, uint32_t set);
     void GfxSpMovememF3dex2(uint8_t index, uint8_t offset, const void* data);
@@ -552,6 +583,8 @@ class Interpreter {
     bool mMipmapsEnabled = true;
     uint8_t mCurrentMipExtraLevels{};
     bool mTextureFbSelected = false; // Slot 0 holds a framebuffer's texture (gDPSetTextureImageFB), not mTextures[0]'s
+    DrawSetup mDraw{};
+    bool mDrawSetupDirty = true;
     bool mTextureUnitStale[SHADER_MAX_TEXTURES]{}; // May not have mRenderingState.mTextures[i] bound
     uint32_t mImportTile = 0;
     std::vector<uint8_t> mMipDecodeBuffer;

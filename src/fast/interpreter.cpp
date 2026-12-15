@@ -2148,6 +2148,20 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
         }
     }
 
+    if (mDrawSetupDirty || is_rect != mDraw.is_rect) {
+        UpdateDrawSetup(is_rect);
+        mDrawSetupDirty = false;
+    }
+
+    EmitTriangle(v_arr);
+
+    if (++mBufVboNumTris == MAX_TRI_BUFFER) {
+        Flush();
+    }
+}
+
+// Runs again only after a command IsDrawSetupNeutral doesn't list.
+void Interpreter::UpdateDrawSetup(bool is_rect) {
     // depth_test is set when the fragment has a depth value to compare (either from vertex Z via
     // RSP G_ZBUFFER, or from the prim-depth register via G_ZS_PRIM) and Z_CMP is requested.
     bool zbuffer_enabled = (mRsp->geometry_mode & G_ZBUFFER) == G_ZBUFFER;
@@ -2282,7 +2296,8 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     ColorCombiner* comb = LookupOrCreateColorCombiner(key);
 
     uint32_t tm = 0;
-    uint32_t tex_width[2], tex_height[2], tex_width2[2], tex_height2[2];
+    // Zeroed, since the shader can ask for a slot the combiner doesn't read
+    uint32_t tex_width[2] = {}, tex_height[2] = {}, tex_width2[2] = {}, tex_height2[2] = {};
     uint32_t fbTileX[2] = {}, fbTileY[2] = {};
     uint8_t fbTileWrapS[2] = {}, fbTileWrapT[2] = {};
     bool fbTileGameDepth[2] = {};
@@ -2481,222 +2496,194 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
 
     mRapi->ShaderGetInfo(prg, &numInputs, usedTextures);
 
-    struct GfxClipParameters clip_parameters = mRapi->GetClipParameters();
-
-    // A framebuffer tile is sampled in place, so the wrap its mask gives it in TMEM is done per triangle: the triangle
-    // moves by whole periods into the tile. One that crosses a period still samples past the tile.
-    float fbWrapU[2] = {}, fbWrapV[2] = {};
-    const auto firstPeriod = [](float lowest, int shift, float origin, uint8_t mask) {
-        lowest /= 32.0f;
-        if (shift != 0) {
-            lowest = shift <= 10 ? lowest / (1 << shift) : lowest * (1 << (16 - shift));
+    static const auto unit = [] {
+        std::array<float, 256> table;
+        for (int c = 0; c < 256; c++) {
+            table[c] = c / 255.0f;
         }
-        const float period = (float)(1 << mask);
-        return floorf((lowest - origin / 4.0f) / period) * period;
+        return table;
+    }();
+    DrawSetup& d = mDraw;
+    d.is_rect = is_rect;
+    d.clip = mRapi->GetClipParameters();
+    d.unit = unit.data();
+    d.numUvs = d.numShades = 0;
+    uint8_t at = 4;
+    const auto constant = [&](const RGBA& c) {
+        d.vertex[at++] = unit[c.r];
+        d.vertex[at++] = unit[c.g];
+        d.vertex[at++] = unit[c.b];
+    };
+    const auto shade = [&](ShadeSource source, bool alpha) {
+        d.shades[d.numShades++] = { at, source, alpha };
+        at += alpha ? 1 : 3;
+    };
+    // A slot nothing was loaded to has no size. Its coordinates have to stay finite.
+    const auto axis = [&](int shift, uint16_t origin, uint32_t fbTile, uint8_t fbTileWrap, uint32_t size) {
+        VertexAxis a{};
+        if (size != 0) {
+            const float texels = (shift <= 10 ? 1.0f / (1 << shift) : (float)(1 << (16 - shift))) / 32.0f;
+            // Linear filter adds 0.5f to the coordinates
+            const bool linear = (mRdp->other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT;
+            a.scale = texels / size;
+            a.offset = ((linear && !is_rect ? 0.5f : 0.0f) + fbTile - origin / 4.0f) / size;
+            a.texels = texels;
+            a.origin = origin / 4.0f;
+            a.period = fbTileWrap != 0 ? (float)(1 << fbTileWrap) : 0.0f;
+            a.perTexel = 1.0f / size;
+        }
+        return a;
     };
     for (int t = 0; t < 2; t++) {
-        const auto& wrapTile = mRdp->texture_tile[effective_tile[t]];
-        if (usedTextures[t] && fbTileWrapS[t] != 0) {
-            fbWrapU[t] = firstPeriod(std::min({ v_arr[0]->u, v_arr[1]->u, v_arr[2]->u }), wrapTile.shifts, wrapTile.uls,
-                                     fbTileWrapS[t]);
+        if (!usedTextures[t]) {
+            continue;
         }
-        if (usedTextures[t] && fbTileWrapT[t] != 0) {
-            fbWrapV[t] = firstPeriod(std::min({ v_arr[0]->v, v_arr[1]->v, v_arr[2]->v }), wrapTile.shiftt, wrapTile.ult,
-                                     fbTileWrapT[t]);
+        const auto& tile = mRdp->texture_tile[effective_tile[t]];
+        VertexUv& uv = d.uvs[d.numUvs++];
+        uv.at = at;
+        uv.u = axis(tile.shifts, tile.uls, fbTileX[t], fbTileWrapS[t], tex_width[t]);
+        uv.v = axis(tile.shiftt, tile.ult, fbTileY[t], fbTileWrapT[t], tex_height[t]);
+        if (fbTileGameDepth[t]) {
+            // The game framebuffer's fit: the screen's width is fitted to the window's aspect ratio
+            const float fit = mGameAspectRatio / ((float)mCurDimensions.width / (float)mCurDimensions.height);
+            uv.u.scale *= fit;
+            uv.u.offset = 0.5f + (uv.u.offset - 0.5f) * fit;
+            uv.u.perTexel *= fit;
+        }
+        at += 2;
+        if (tm & (1 << 2 * t)) {
+            d.vertex[at++] = (tex_width2[t] - 0.5f) / tex_width[t];
+        }
+        if (tm & (1 << (2 * t + 1))) {
+            d.vertex[at++] = (tex_height2[t] - 0.5f) / tex_height[t];
         }
     }
 
-    for (int i = 0; i < 3; i++) {
-        float z = v_arr[i]->z, w = v_arr[i]->w;
-        if (clip_parameters.z_is_from_0_to_1) {
-            z = (z + w) / 2.0f;
+    if (use_fog) {
+        if (use_blend_color) {
+            // Shroud/blend mode: blend toward blend_color using fog alpha as factor
+            constant(mRdp->blend_color);
+            d.vertex[at++] = unit[mRdp->fog_color.a];
+        } else {
+            constant(mRdp->fog_color);
+            shade(ShadeSource::Vertex, true); // fog factor (not alpha)
         }
+    }
 
-        mBufVbo[mBufVboLen++] = v_arr[i]->x;
-        mBufVbo[mBufVboLen++] = clip_parameters.invertY ? -v_arr[i]->y : v_arr[i]->y;
-        mBufVbo[mBufVboLen++] = z;
-        mBufVbo[mBufVboLen++] = w;
+    if (use_grayscale) {
+        constant(mRdp->grayscale_color);
+        d.vertex[at++] = unit[mRdp->grayscale_color.a]; // lerp interpolation factor (not alpha)
+    }
 
-        for (int t = 0; t < 2; t++) {
-            if (!usedTextures[t]) {
-                continue;
+    for (int j = 0; j < numInputs; j++) {
+        for (int k = 0; k < 1 + (use_alpha ? 1 : 0); k++) {
+            RGBA color{};
+            bool shaded = false, lod = false;
+            switch (comb->shader_input_mapping[k][j]) {
+                    // Note: CCMUX constants and ACMUX constants used here have same value, which is why this works
+                    // (except LOD fraction).
+                case G_CCMUX_PRIMITIVE:
+                    color = mRdp->prim_color;
+                    break;
+                case G_CCMUX_SHADE:
+                    shaded = true;
+                    break;
+                case G_CCMUX_ENVIRONMENT:
+                    color = mRdp->env_color;
+                    break;
+                case G_CCMUX_PRIMITIVE_ALPHA:
+                    color.r = color.g = color.b = mRdp->prim_color.a;
+                    break;
+                case G_CCMUX_ENV_ALPHA:
+                    color.r = color.g = color.b = mRdp->env_color.a;
+                    break;
+                case G_CCMUX_PRIM_LOD_FRAC:
+                    color.r = color.g = color.b = mRdp->prim_lod_fraction;
+                    break;
+                case G_CCMUX_LOD_FRACTION:
+                    lod = (mRdp->other_mode_l & G_TL_LOD) != 0;
+                    color.r = color.g = color.b = color.a = 255;
+                    break;
+                case G_CCMUX_KEY_CENTER:
+                    color = mRdp->key_center;
+                    break;
+                case G_CCMUX_KEY_SCALE:
+                    color = mRdp->key_scale;
+                    break;
+                case G_CCMUX_CONVERT_K4:
+                    color.r = color.g = color.b = mRdp->convert_k[4];
+                    break;
+                case G_CCMUX_CONVERT_K5:
+                    color.r = color.g = color.b = mRdp->convert_k[5];
+                    break;
+                case G_ACMUX_PRIM_LOD_FRAC:
+                    color.a = mRdp->prim_lod_fraction;
+                    break;
+                default:
+                    break;
             }
-            float u = v_arr[i]->u / 32.0f;
-            float v = v_arr[i]->v / 32.0f;
-
-            uint32_t uv_tile = effective_tile[t];
-            int shifts = mRdp->texture_tile[uv_tile].shifts;
-            int shiftt = mRdp->texture_tile[uv_tile].shiftt;
-            if (shifts != 0) {
-                if (shifts <= 10) {
-                    u /= 1 << shifts;
-                } else {
-                    u *= 1 << (16 - shifts);
-                }
-            }
-            if (shiftt != 0) {
-                if (shiftt <= 10) {
-                    v /= 1 << shiftt;
-                } else {
-                    v *= 1 << (16 - shiftt);
-                }
-            }
-
-            u -= mRdp->texture_tile[uv_tile].uls / 4.0f;
-            v -= mRdp->texture_tile[uv_tile].ult / 4.0f;
-            u += fbTileX[t] - fbWrapU[t];
-            v += fbTileY[t] - fbWrapV[t];
-
-            if ((mRdp->other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT) {
-                // Linear filter adds 0.5f to the coordinates
-                if (!is_rect) {
-                    u += 0.5f;
-                    v += 0.5f;
-                }
-            }
-
-            float s = u / tex_width[t];
-            if (fbTileGameDepth[t]) {
-                // The game framebuffer's fit: the screen's width is fitted to the window's aspect ratio
-                s = 0.5f + (s - 0.5f) * mGameAspectRatio / ((float)mCurDimensions.width / (float)mCurDimensions.height);
-            }
-            mBufVbo[mBufVboLen++] = s;
-            mBufVbo[mBufVboLen++] = v / tex_height[t];
-
-            bool clampS = tm & (1 << 2 * t);
-            bool clampT = tm & (1 << 2 * t + 1);
-
-            if (clampS) {
-                mBufVbo[mBufVboLen++] = (tex_width2[t] - 0.5f) / tex_width[t];
-            }
-
-            if (clampT) {
-                mBufVbo[mBufVboLen++] = (tex_height2[t] - 0.5f) / tex_height[t];
-            }
-        }
-
-        if (use_fog) {
-            if (use_blend_color) {
-                // Shroud/blend mode: blend toward blend_color using fog alpha as factor
-                mBufVbo[mBufVboLen++] = mRdp->blend_color.r / 255.0f;
-                mBufVbo[mBufVboLen++] = mRdp->blend_color.g / 255.0f;
-                mBufVbo[mBufVboLen++] = mRdp->blend_color.b / 255.0f;
-                mBufVbo[mBufVboLen++] = mRdp->fog_color.a / 255.0f;
+            const bool alpha = k == 1;
+            if (shaded && alpha && use_fog && !use_blend_color) {
+                // Shade alpha is 100% for standard fog, blend color mode preserves
+                // it since fog alpha is the blend factor
+                d.vertex[at++] = 1.0f;
+            } else if (shaded || lod) {
+                shade(lod ? ShadeSource::Lod : ShadeSource::Vertex, alpha);
+            } else if (alpha) {
+                d.vertex[at++] = unit[color.a];
             } else {
-                mBufVbo[mBufVboLen++] = mRdp->fog_color.r / 255.0f;
-                mBufVbo[mBufVboLen++] = mRdp->fog_color.g / 255.0f;
-                mBufVbo[mBufVboLen++] = mRdp->fog_color.b / 255.0f;
-                mBufVbo[mBufVboLen++] = v_arr[i]->color.a / 255.0f; // fog factor (not alpha)
+                constant(color);
             }
         }
+    }
+    d.numFloats = at;
+}
 
-        if (use_grayscale) {
-            mBufVbo[mBufVboLen++] = mRdp->grayscale_color.r / 255.0f;
-            mBufVbo[mBufVboLen++] = mRdp->grayscale_color.g / 255.0f;
-            mBufVbo[mBufVboLen++] = mRdp->grayscale_color.b / 255.0f;
-            mBufVbo[mBufVboLen++] = mRdp->grayscale_color.a / 255.0f; // lerp interpolation factor (not alpha)
+void Interpreter::EmitTriangle(LoadedVertex* const v_arr[3]) {
+    const DrawSetup& d = mDraw;
+    // A framebuffer tile is sampled in place, so the wrap its mask gives it in TMEM is done per triangle: the triangle
+    // moves by whole periods into the tile. One that crosses a period still samples past the tile.
+    float wrapU[2] = {}, wrapV[2] = {};
+    const auto wrap = [](const VertexAxis& a, float lowest) {
+        return a.period == 0.0f ? 0.0f : floorf((lowest * a.texels - a.origin) / a.period) * a.period * a.perTexel;
+    };
+    for (int t = 0; t < d.numUvs; t++) {
+        wrapU[t] = wrap(d.uvs[t].u, std::min({ v_arr[0]->u, v_arr[1]->u, v_arr[2]->u }));
+        wrapV[t] = wrap(d.uvs[t].v, std::min({ v_arr[0]->v, v_arr[1]->v, v_arr[2]->v }));
+    }
+
+    float* out = mBufVbo + mBufVboLen;
+    for (int i = 0; i < 3; i++, out += d.numFloats) {
+        const LoadedVertex& v = *v_arr[i];
+        memcpy(out + 4, d.vertex + 4, (d.numFloats - 4) * sizeof(float));
+        out[0] = v.x;
+        out[1] = d.clip.invertY ? -v.y : v.y;
+        out[2] = d.clip.z_is_from_0_to_1 ? (v.z + v.w) / 2.0f : v.z;
+        out[3] = v.w;
+        for (int t = 0; t < d.numUvs; t++) {
+            const VertexUv& uv = d.uvs[t];
+            out[uv.at] = v.u * uv.u.scale + uv.u.offset - wrapU[t];
+            out[uv.at + 1] = v.v * uv.v.scale + uv.v.offset - wrapV[t];
         }
-
-        for (int j = 0; j < numInputs; j++) {
-            RGBA* color;
-            RGBA tmp;
-            for (int k = 0; k < 1 + (use_alpha ? 1 : 0); k++) {
-                switch (comb->shader_input_mapping[k][j]) {
-                        // Note: CCMUX constants and ACMUX constants used here have same value, which is why this works
-                        // (except LOD fraction).
-                    case G_CCMUX_PRIMITIVE:
-                        color = &mRdp->prim_color;
-                        break;
-                    case G_CCMUX_SHADE:
-                        color = &v_arr[i]->color;
-                        break;
-                    case G_CCMUX_ENVIRONMENT:
-                        color = &mRdp->env_color;
-                        break;
-                    case G_CCMUX_PRIMITIVE_ALPHA: {
-                        tmp.r = tmp.g = tmp.b = mRdp->prim_color.a;
-                        color = &tmp;
-                        break;
-                    }
-                    case G_CCMUX_ENV_ALPHA: {
-                        tmp.r = tmp.g = tmp.b = mRdp->env_color.a;
-                        color = &tmp;
-                        break;
-                    }
-                    case G_CCMUX_PRIM_LOD_FRAC: {
-                        tmp.r = tmp.g = tmp.b = mRdp->prim_lod_fraction;
-                        color = &tmp;
-                        break;
-                    }
-                    case G_CCMUX_LOD_FRACTION: {
-                        if (mRdp->other_mode_l & G_TL_LOD) {
-                            // "Hack" that works for Bowser - Peach painting
-                            float distance_frac = (v1->w - 3000.0f) / 3000.0f;
-                            if (distance_frac < 0.0f) {
-                                distance_frac = 0.0f;
-                            }
-                            if (distance_frac > 1.0f) {
-                                distance_frac = 1.0f;
-                            }
-                            tmp.r = tmp.g = tmp.b = tmp.a = distance_frac * 255.0f;
-                        } else {
-                            tmp.r = tmp.g = tmp.b = tmp.a = 255.0f;
-                        }
-                        color = &tmp;
-                        break;
-                    }
-                    case G_CCMUX_KEY_CENTER:
-                        color = &mRdp->key_center;
-                        break;
-                    case G_CCMUX_KEY_SCALE:
-                        color = &mRdp->key_scale;
-                        break;
-                    case G_CCMUX_CONVERT_K4: {
-                        tmp.r = tmp.g = tmp.b = mRdp->convert_k[4];
-                        color = &tmp;
-                        break;
-                    }
-                    case G_CCMUX_CONVERT_K5: {
-                        tmp.r = tmp.g = tmp.b = mRdp->convert_k[5];
-                        color = &tmp;
-                        break;
-                    }
-                    case G_ACMUX_PRIM_LOD_FRAC:
-                        tmp.a = mRdp->prim_lod_fraction;
-                        color = &tmp;
-                        break;
-                    default:
-                        memset(&tmp, 0, sizeof(tmp));
-                        color = &tmp;
-                        break;
-                }
-                if (k == 0) {
-                    mBufVbo[mBufVboLen++] = color->r / 255.0f;
-                    mBufVbo[mBufVboLen++] = color->g / 255.0f;
-                    mBufVbo[mBufVboLen++] = color->b / 255.0f;
-                } else {
-                    if (use_fog && !use_blend_color && color == &v_arr[i]->color) {
-                        // Shade alpha is 100% for standard fog, blend color mode preserves
-                        // it since fog alpha is the blend factor
-                        mBufVbo[mBufVboLen++] = 1.0f;
-                    } else {
-                        mBufVbo[mBufVboLen++] = color->a / 255.0f;
-                    }
-                }
+        for (int k = 0; k < d.numShades; k++) {
+            const VertexShade& shade = d.shades[k];
+            RGBA color = v.color;
+            if (shade.source == ShadeSource::Lod) {
+                // "Hack" that works for Bowser - Peach painting
+                const float distance_frac = std::clamp((v_arr[0]->w - 3000.0f) / 3000.0f, 0.0f, 1.0f);
+                color.r = color.g = color.b = color.a = distance_frac * 255.0f;
+            }
+            float* to = out + shade.at;
+            if (shade.alpha) {
+                to[0] = d.unit[color.a];
+            } else {
+                to[0] = d.unit[color.r];
+                to[1] = d.unit[color.g];
+                to[2] = d.unit[color.b];
             }
         }
-
-        // struct RGBA *color = &v_arr[i]->color;
-        // mBufVbo[mBufVboLen++] = color->r / 255.0f;
-        // mBufVbo[mBufVboLen++] = color->g / 255.0f;
-        // mBufVbo[mBufVboLen++] = color->b / 255.0f;
-        // mBufVbo[mBufVboLen++] = color->a / 255.0f;
     }
-
-    if (++mBufVboNumTris == MAX_TRI_BUFFER) {
-        // if (++mBufVbo_num_tris == 1) {
-        Flush();
-    }
+    mBufVboLen += 3 * d.numFloats;
 }
 
 void Interpreter::GfxSpGeometryMode(uint32_t clear, uint32_t set) {
@@ -3338,6 +3325,7 @@ void Interpreter::GfxDrawRectangle(int32_t ulx, int32_t uly, int32_t lrx, int32_
     mRdp->viewport = default_viewport;
     mRdp->viewport_or_scissor_changed = true;
     mRsp->geometry_mode = 0;
+    mDrawSetupDirty = true;
 
     GfxSpTri1(MAX_VERTICES + 0, MAX_VERTICES + 1, MAX_VERTICES + 3, true);
     GfxSpTri1(MAX_VERTICES + 1, MAX_VERTICES + 2, MAX_VERTICES + 3, true);
@@ -3345,6 +3333,7 @@ void Interpreter::GfxDrawRectangle(int32_t ulx, int32_t uly, int32_t lrx, int32_
     mRsp->geometry_mode = geometry_mode_saved;
     mRdp->viewport = viewport_saved;
     mRdp->viewport_or_scissor_changed = true;
+    mDrawSetupDirty = true;
 
     if (cycle_type == G_CYC_COPY) {
         mRdp->other_mode_h = saved_other_mode_h;
@@ -5371,6 +5360,31 @@ static void gfx_set_ucode_handler(UcodeHandlers ucode) {
     }
 }
 
+// Commands that neither read nor change what UpdateDrawSetup works out.
+static bool IsDrawSetupNeutral(int8_t opcode) {
+    if (ucode_handler_index != ucode_f3dex2) {
+        return false;
+    }
+    switch (opcode) {
+        case F3DEX2_G_VTX:
+        case F3DEX2_G_MODIFYVTX:
+        case F3DEX2_G_TRI1:
+        case F3DEX2_G_TRI2:
+        case F3DEX2_G_QUAD:
+        case F3DEX2_G_MTX:
+        case F3DEX2_G_POPMTX:
+        case F3DEX2_G_DL:
+        case F3DEX2_G_ENDDL:
+        case F3DEX2_G_CULLDL:
+        case RDP_G_RDPPIPESYNC:
+        case RDP_G_RDPTILESYNC:
+        case RDP_G_RDPLOADSYNC:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static void gfx_step() {
     auto& cmd = g_exec_stack.currCmd();
     auto cmd0 = cmd;
@@ -5389,6 +5403,10 @@ static void gfx_step() {
         SPDLOG_INFO(TRACE, (uint8_t)opcode, cmd->words.trace.file, cmd->words.trace.idx, cmd->words.w0, cmd->words.w1);
     }
 #endif
+
+    if (!IsDrawSetupNeutral(opcode)) {
+        mInstance->mDrawSetupDirty = true;
+    }
 
     if (opcode == F3DEX2_G_LOAD_UCODE) {
         gfx_set_ucode_handler((UcodeHandlers)(cmd->words.w0 & 0xFFFFFF));
@@ -5679,6 +5697,7 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
     mRenderingState.viewport = {};
     mRenderingState.scissor = {};
     std::fill(std::begin(mTextureUnitStale), std::end(mTextureUnitStale), true);
+    mDrawSetupDirty = true;
 
     auto dbg = mGfxDebugger;
     g_exec_stack.start((F3DGfx*)commands);
