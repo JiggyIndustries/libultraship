@@ -5429,8 +5429,36 @@ static bool IsDrawSetupNeutral(int8_t opcode) {
     }
 }
 
-static void gfx_step() {
+// None of these change the list being read. Leaves next at the first command that isn't one.
+static void gfx_run_triangles_f3dex2(F3DGfx*& next) {
+    for (;; ++next) {
+        F3DGfx* cmd = next;
+        switch ((int8_t)(cmd->words.w0 >> 24)) {
+            case F3DEX2_G_TRI2:
+                gfx_tri2_handler_f3dex(&cmd);
+                break;
+            case F3DEX2_G_TRI1:
+                gfx_tri1_handler_f3dex2(&cmd);
+                break;
+            case F3DEX2_G_QUAD:
+                gfx_quad_handler_f3dex2(&cmd);
+                break;
+            case F3DEX2_G_VTX:
+                gfx_vtx_handler_f3dex2(&cmd);
+                break;
+            default:
+                return;
+        }
+    }
+}
+
+static void gfx_step(bool debugging) {
     auto& cmd = g_exec_stack.currCmd();
+#ifndef USE_GBI_TRACE
+    if (ucode_handler_index == ucode_f3dex2 && !debugging) {
+        gfx_run_triangles_f3dex2(cmd);
+    }
+#endif
     auto cmd0 = cmd;
     int8_t opcode = (int8_t)(cmd->words.w0 >> 24);
 
@@ -5744,11 +5772,11 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
     mDrawSetupDirty = true;
 
     auto dbg = mGfxDebugger;
+    const bool debugging = dbg->IsDebugging();
     g_exec_stack.start((F3DGfx*)commands);
     while (!g_exec_stack.cmd_stack.empty()) {
-        auto cmd = g_exec_stack.cmd_stack.top();
-
-        if (dbg->IsDebugging()) {
+        if (debugging) {
+            auto cmd = g_exec_stack.cmd_stack.top();
             g_exec_stack.gfx_path.push_back(cmd);
             if (dbg->HasBreakPoint(g_exec_stack.gfx_path)) {
                 // On a breakpoint with the active framebuffer still set, we need to reset back to prevent
@@ -5762,7 +5790,7 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
             }
             g_exec_stack.gfx_path.pop_back();
         }
-        gfx_step();
+        gfx_step(debugging);
     }
 
     Flush();
