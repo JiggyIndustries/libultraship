@@ -139,6 +139,7 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     std::string BuildFsShader(const CCFeatures& cc_features);
     void SetPerDrawUniforms();
     void ActivateTextureUnit(int tile);
+    void RebindTexture();
     GLint MinFilter(bool linear_filter, uint32_t levels) const;
     void BindTextureArray(int tile, GLuint array);
     void UploadLayer(const uint8_t* rgba32Buf, uint32_t width, uint32_t height, uint32_t level, uint32_t levels);
