@@ -117,9 +117,11 @@ void GfxRenderingAPIOGL::SetPerDrawUniforms() {
 
 void GfxRenderingAPIOGL::UnloadShader(ShaderProgram* old_prg) {
     if (old_prg != nullptr && old_prg == mLastLoadedShader) {
-        for (unsigned int i = 0; i < old_prg->numAttribs; i++) {
-            if (old_prg->attribLocations[i] >= 0) {
-                glDisableVertexAttribArray(old_prg->attribLocations[i]);
+        if (old_prg->vertexArray == 0) {
+            for (unsigned int i = 0; i < old_prg->numAttribs; i++) {
+                if (old_prg->attribLocations[i] >= 0) {
+                    glDisableVertexAttribArray(old_prg->attribLocations[i]);
+                }
             }
         }
         mLastLoadedShader = nullptr;
@@ -131,7 +133,11 @@ void GfxRenderingAPIOGL::LoadShader(ShaderProgram* new_prg) {
     mCurrentShaderProgram = new_prg;
     if (new_prg != mLastLoadedShader) {
         glUseProgram(new_prg->openglProgramId);
-        VertexArraySetAttribs(new_prg);
+        if (new_prg->vertexArray != 0) {
+            glBindVertexArray(new_prg->vertexArray);
+        } else {
+            VertexArraySetAttribs(new_prg);
+        }
         mLastLoadedShader = new_prg;
     }
     SetUniforms(new_prg);
@@ -450,6 +456,9 @@ void GfxRenderingAPIOGL::ClearShaderCache() {
     UnloadShader(mLastLoadedShader);
     for (auto& [key, prg] : mShaderProgramPool) {
         glDeleteProgram(prg.openglProgramId);
+        if (prg.vertexArray != 0) {
+            glDeleteVertexArrays(1, &prg.vertexArray);
+        }
     }
     mShaderProgramPool.clear();
 }
@@ -558,6 +567,11 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
         prg->numFloats += prg->attribIsColor[i] ? 1 : prg->attribSizes[i];
     }
     prg->numAttribs = cnt;
+    if (mSupportsVertexArrays) {
+        glGenVertexArrays(1, &prg->vertexArray);
+        glBindVertexArray(prg->vertexArray);
+        VertexArraySetAttribs(prg);
+    }
 
     prg->frameCountLocation = glGetUniformLocation(shader_program, "frame_count");
     prg->noiseScaleLocation = glGetUniformLocation(shader_program, "noise_scale");
@@ -976,7 +990,7 @@ void GfxRenderingAPIOGL::Init() {
 
     GLint major = 0;
     glGetIntegerv(GL_MAJOR_VERSION, &major); // an error before 3.0, which leaves it 0
-    mSupportsTextureArrays = major >= 3;
+    mSupportsTextureArrays = mSupportsVertexArrays = major >= 3;
 }
 
 void GfxRenderingAPIOGL::OnResize() {

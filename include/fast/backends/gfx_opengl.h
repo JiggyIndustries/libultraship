@@ -28,6 +28,7 @@
 namespace Fast {
 struct ShaderProgram {
     GLuint openglProgramId;
+    GLuint vertexArray;
     uint8_t numInputs;
     bool usedTextures[SHADER_MAX_TEXTURES];
     uint8_t numFloats;
@@ -151,6 +152,7 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     TextureArrays<GLuint> mTextureArrays;
     GLuint mLastBoundArrays[2] = {};
     bool mSupportsTextureArrays = false;
+    bool mSupportsVertexArrays = false;
     uint8_t mCurrentTile;
     int8_t mLastActiveTexture = -1;
     int8_t mLastBlendEnabled = -1;
