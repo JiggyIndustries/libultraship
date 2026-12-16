@@ -107,7 +107,7 @@ class GfxWindowBackendDXGI final : public GfxWindowBackend {
     HANDLE mTimer;
     bool mTearingSupport;
     bool mMousePressed[5];
-    LARGE_INTEGER mPreviousPresentTime;
+    int64_t mPreviousPresentTime{}; // in 100 ns
 
     RAWINPUTDEVICE mRawInputDevice[1];
     POINT mPrevMouseCursorPos;

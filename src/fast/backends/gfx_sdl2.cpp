@@ -2,6 +2,8 @@
 
 #include <stdio.h>
 
+#include <algorithm>
+
 #include "fast/Fast3dWindow.h"
 
 #ifdef __MINGW32__
@@ -697,7 +699,8 @@ static uint64_t qpc_to_100ns(uint64_t qpc) {
 void GfxWindowBackendSDL2::SyncFramerateWithTime() const {
     uint64_t t = qpc_to_100ns(SDL_GetPerformanceCounter());
 
-    const int64_t next = previous_time + 10 * FRAME_INTERVAL_US_NUMERATOR / FRAME_INTERVAL_US_DENOMINATOR;
+    const int64_t interval = 10 * FRAME_INTERVAL_US_NUMERATOR / FRAME_INTERVAL_US_DENOMINATOR;
+    const int64_t next = previous_time + interval;
     int64_t left = next - t;
 #ifdef _WIN32
     // We want to exit a bit early, so we can busy-wait the rest to never miss the deadline
@@ -728,13 +731,8 @@ void GfxWindowBackendSDL2::SyncFramerateWithTime() const {
         t = qpc_to_100ns(SDL_GetPerformanceCounter());
     }
 #endif
-    if (left > 0 && t - next < 10000) {
-        // In case it takes some time for the application to wake up after sleep,
-        // or inaccurate mTimer,
-        // don't let that slow down the framerate.
-        t = next;
-    }
-    previous_time = t;
+    // A late frame doesn't move the ones after it, unless it is later than they can make up
+    previous_time = std::max<int64_t>(next, (int64_t)t - interval);
 }
 
 void GfxWindowBackendSDL2::SwapBuffersBegin() {

@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <math.h>
 
+#include <algorithm>
 #include <map>
 #include <set>
 #include <string>
@@ -885,8 +886,8 @@ void GfxWindowBackendDXGI::SwapBuffersBegin() {
 
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
-    int64_t next = qpc_to_100ns(mPreviousPresentTime.QuadPart) +
-                   FRAME_INTERVAL_NS_NUMERATOR / (FRAME_INTERVAL_NS_DENOMINATOR * 100);
+    const int64_t interval = FRAME_INTERVAL_NS_NUMERATOR / (FRAME_INTERVAL_NS_DENOMINATOR * 100);
+    const int64_t next = mPreviousPresentTime + interval;
     int64_t left = next - qpc_to_100ns(t.QuadPart) - 15000UL;
     if (left > 0) {
         LARGE_INTEGER li;
@@ -902,8 +903,8 @@ void GfxWindowBackendDXGI::SwapBuffersBegin() {
         QueryPerformanceCounter(&t);
         t.QuadPart = qpc_to_100ns(t.QuadPart);
     }
-    QueryPerformanceCounter(&t);
-    mPreviousPresentTime = t;
+    // A late frame doesn't move the ones after it, unless it is later than they can make up
+    mPreviousPresentTime = std::max<int64_t>(next, t.QuadPart - interval);
     if (mTearingSupport && !mVsyncEnabled) {
         // 512: DXGI_PRESENT_ALLOW_TEARING - allows for true V-Sync off with flip model
         ThrowIfFailed(swap_chain->Present(mVsyncEnabled, DXGI_PRESENT_ALLOW_TEARING));
