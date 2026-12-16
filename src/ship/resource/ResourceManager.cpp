@@ -324,7 +324,8 @@ ResourceManager::LoadResourcesProcess(const ResourceFilter& filter) {
 
     for (size_t i = 0; i < fileList->size(); i++) {
         auto fileName = std::string(fileList->operator[](i));
-        auto resource = LoadResource({ fileName, filter.Owner, filter.Parent });
+        // This is a pool job. Waiting for another one hangs when the pool has no thread to spare.
+        auto resource = LoadResourceProcess({ fileName, filter.Owner, filter.Parent });
         loadedList->push_back(resource);
     }
 
