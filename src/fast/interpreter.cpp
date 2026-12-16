@@ -5100,7 +5100,7 @@ bool gfx_read_fb_handler_custom(F3DGfx** cmd0) {
     width = C1(0, 16);
     height = C1(16, 16);
 
-    gfx->ChangeFramebuffer([gfx, fbId, width, height, rgba16Buffer, bswap] {
+    const auto read = [gfx, fbId, width, height, rgba16Buffer, bswap] {
         gfx->mRapi->ReadFramebufferToCPU(fbId, width, height, rgba16Buffer);
 #ifndef IS_BIGENDIAN
         // byteswap the output to BE
@@ -5110,7 +5110,13 @@ bool gfx_read_fb_handler_custom(F3DGfx** cmd0) {
             }
         }
 #endif
-    });
+    };
+    // The rest of the list can draw from the buffer
+    if (gfx->DrawRunSoFar()) {
+        read();
+    } else {
+        gfx->ChangeFramebuffer(read);
+    }
 
     return false;
 }
@@ -6136,8 +6142,24 @@ void Interpreter::RunGuiOnly() {
 }
 
 void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_replacements) {
+    mRunDrawn = 0;
+    mRunStarted = false;
     Record(commands, mtx_replacements, mRunPass);
-    DrawPass(mRunPass, [] {});
+    DrawRunSoFar();
+    EndPass();
+}
+
+// Draws what a Run has recorded, for a command that needs it drawn before the next one is read. False in a Record.
+bool Interpreter::DrawRunSoFar() {
+    if (mPass != &mRunPass) {
+        return false;
+    }
+    Flush();
+    DrawBatches(mRunPass, mRunDrawn, !mRunStarted, [] {});
+    mRunStarted = true;
+    mRunDrawn = mRunPass.numBatches;
+    mRunPass.framebufferSteps.clear();
+    return true;
 }
 
 // Reads the commands into the pass. It can run while Draw draws the pass before, once SetDrawThread is set.
@@ -6327,9 +6349,10 @@ void Interpreter::WritePasses() {
             return;
         }
         RecordedPass& pass = *mWriterPass;
+        const size_t first = mWriterFirst;
         lock.unlock();
         (*mWriterMove)();
-        for (size_t i = 0; i < pass.numBatches; i++) {
+        for (size_t i = first; i < pass.numBatches; i++) {
             WriteVertices(pass, *pass.batches[i]);
             {
                 std::lock_guard<std::mutex> written(mWriterMutex);
@@ -6344,6 +6367,11 @@ void Interpreter::WritePasses() {
 }
 
 void Interpreter::DrawPass(RecordedPass& pass, const std::function<void()>& move) {
+    DrawBatches(pass, 0, true, move);
+    EndPass();
+}
+
+void Interpreter::DrawBatches(RecordedPass& pass, size_t first, bool start, const std::function<void()>& move) {
     if (!mWriterThread.joinable()) {
         mWriterThread = std::thread(&Interpreter::WritePasses, this);
     }
@@ -6351,14 +6379,16 @@ void Interpreter::DrawPass(RecordedPass& pass, const std::function<void()>& move
         std::lock_guard<std::mutex> lock(mWriterMutex);
         mWriterPass = &pass;
         mWriterMove = &move;
-        mBatchesWritten = 0;
+        mWriterFirst = mBatchesWritten = first;
     }
     mWriterCv.notify_all();
 
-    StartPass();
-    size_t written = 0;
+    if (start) {
+        StartPass();
+    }
+    size_t written = first;
     auto step = pass.framebufferSteps.begin();
-    for (size_t i = 0; i <= pass.numBatches; i++) {
+    for (size_t i = first; i <= pass.numBatches; i++) {
         for (; step != pass.framebufferSteps.end() && step->batch == i; ++step) {
             step->run();
         }
@@ -6371,7 +6401,6 @@ void Interpreter::DrawPass(RecordedPass& pass, const std::function<void()>& move
             DrawBatch(*pass.batches[i]);
         }
     }
-    EndPass();
 
     std::unique_lock<std::mutex> lock(mWriterMutex);
     mWriterCv.wait(lock, [this] { return mWriterPass == nullptr; });

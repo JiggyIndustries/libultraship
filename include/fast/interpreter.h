@@ -689,6 +689,8 @@ class Interpreter {
     void MovePass(RecordedPass& pass, const std::unordered_map<Mtx*, MtxF>& mtx_replacements,
                   std::span<const MovedRectangle> rectangles);
     void DrawPass(RecordedPass& pass, const std::function<void()>& move);
+    void DrawBatches(RecordedPass& pass, size_t first, bool start, const std::function<void()>& move);
+    bool DrawRunSoFar();
     void WritePasses();
     static void WriteVertices(const RecordedPass& pass, TriangleBatch& batch);
     void DrawBatch(const TriangleBatch& batch);
@@ -802,6 +804,8 @@ class Interpreter {
     unsigned int mMsaaLevel = 1;
     bool mDroppedFrame{};
     RecordedPass mRunPass;
+    size_t mRunDrawn{}; // how many of its batches DrawRunSoFar has drawn
+    bool mRunStarted{};
     RecordedPass* mPass{};   // the one being recorded
     size_t mFirstOpen{};     // its batches from here on can take more triangles
     TriangleBatch* mBatch{}; // the open one that triangles go to
@@ -813,10 +817,11 @@ class Interpreter {
     GfxClipParameters mClip{}; // of what is being drawn to
 
     std::thread mWriterThread;
-    std::mutex mWriterMutex; // the four below
+    std::mutex mWriterMutex; // the five below
     std::condition_variable mWriterCv;
     RecordedPass* mWriterPass{};
     const std::function<void()>* mWriterMove{};
+    size_t mWriterFirst{};
     size_t mBatchesWritten{};
     bool mWriterStop{};
 
