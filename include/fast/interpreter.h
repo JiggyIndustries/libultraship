@@ -10,7 +10,11 @@
 #include <stack>
 #include <string>
 #include <string_view>
+#include <array>
+#include <atomic>
+#include <functional>
 #include <memory>
+#include <span>
 
 #include "fast/lus_gbi.h"
 #include "fast/types.h"
@@ -143,9 +147,14 @@ class GfxRenderingAPI;
 class GfxWindowBackend;
 
 constexpr size_t MAX_SEGMENT_POINTERS = 16;
-constexpr int MAX_BATCHES = 32;
+constexpr int MAX_OPEN_BATCHES = 32;
+constexpr size_t MAX_BATCH_VERTICES = 8192;
+constexpr size_t MAX_BATCH_INDICES = 24576;
 constexpr uint32_t NO_TEXTURE = UINT32_MAX;
 constexpr uint32_t LAYERED_BINDING = 0x80000000;
+constexpr uint32_t FRAMEBUFFER_BINDING = 0x40000000;
+constexpr uint32_t NOT_SHADED = UINT32_MAX;
+constexpr uint32_t NO_TRANSFORM = UINT32_MAX;
 constexpr size_t SHADER_ID_SHIFT = static_cast<size_t>(ShaderOpts::PRISM_SHADER);
 constexpr int16_t ShaderIdUnmask(uint64_t id) {
     return (id >> SHADER_ID_SHIFT) & 0xFFFF;
@@ -181,6 +190,8 @@ struct GfxExecStack {
 struct XYWidthHeight {
     int16_t x, y;
     uint32_t width, height;
+
+    bool operator==(const XYWidthHeight&) const noexcept = default;
 };
 
 struct GfxDimensions {
@@ -189,13 +200,12 @@ struct GfxDimensions {
     float aspect_ratio;
 };
 
-// Empty for a texture outside an array, which has its sampler in TextureCacheValue
-struct TextureArraySampler {
+struct TextureSampler {
     bool layered;
     bool linear_filter;
     uint8_t cms, cmt;
 
-    bool operator==(const TextureArraySampler&) const noexcept = default;
+    bool operator==(const TextureSampler&) const noexcept = default;
 };
 
 struct TextureCacheKey {
@@ -205,7 +215,7 @@ struct TextureCacheKey {
     uint8_t palette_index;
     uint32_t size_bytes;
     uint8_t mip_levels;
-    TextureArraySampler sampler;
+    TextureSampler sampler; // empty for a texture outside an array, whose sampler can change
 
     bool operator==(const TextureCacheKey&) const noexcept = default;
 
@@ -222,8 +232,6 @@ typedef std::pair<const TextureCacheKey, struct TextureCacheValue> TextureCacheN
 
 struct TextureCacheValue {
     uint32_t texture_id;
-    uint8_t cms, cmt;
-    bool linear_filter;
 
     std::list<struct TextureCacheMapIter>::iterator lru_location;
 };
@@ -236,11 +244,21 @@ struct RGBA {
     uint8_t r, g, b, a;
 };
 
+struct VertexSource {
+    int16_t position[3];
+    uint32_t transform; // in the pass's transforms, or NO_TRANSFORM for a rectangle's corner
+};
+
 struct LoadedVertex {
-    float x, y, z, w;
-    float u, v;
+    VertexSource source;
     struct RGBA color;
-    uint8_t clip_rej;
+    float u, v;
+    uint32_t emitted; // the mEmitSerial that index is from
+    uint16_t index;
+    bool changes;         // moving, shaded or both
+    uint32_t shaded;      // in the pass's shadedVertices, or NOT_SHADED
+    const F3DVtx* moving; // where the position is, or null
+    float corner[4];      // of a rectangle, in clip space
 };
 
 struct RawTexMetadata {
@@ -358,7 +376,6 @@ struct RDP {
 
     struct XYWidthHeight viewport, scissor;
     struct XYWidthHeight viewport_game, scissor_game; // the game's values, in screen coordinates
-    bool viewport_or_scissor_changed;
     void* z_buf_address;
     void* color_image_address;
 };
@@ -397,7 +414,6 @@ struct RenderingState {
     bool alpha_blend;
     struct XYWidthHeight viewport, scissor;
     struct ShaderProgram* mShaderProgram;
-    TextureCacheNode* mTextures[SHADER_MAX_TEXTURES];
 };
 
 struct VertexAxis {
@@ -415,14 +431,16 @@ enum class ShadeSource : uint8_t { Vertex, Lod };
 struct VertexShade {
     uint8_t at;
     ShadeSource source;
-    bool alpha; // the color's alpha, not its rgb
+    uint32_t mask; // the bytes of the color that take the source's
 };
 
-// What UpdateDrawSetup works out for EmitTriangle. vertex has the floats every triangle shares.
+// What UpdateDrawSetup works out for EmitTriangle. vertex has the floats every triangle shares, after the position.
 struct DrawSetup {
     bool is_rect;
+    bool hidden;       // both sides are culled
+    bool keeps, turns; // triangles are drawn as they are, turned around, or both
     bool wraps;
-    GfxClipParameters clip;
+    bool lod;
     uint8_t numFloats, numUvs, numShades;
     VertexUv uvs[2];
     VertexShade shades[16];
@@ -431,17 +449,110 @@ struct DrawSetup {
 
 struct BatchState {
     struct ShaderProgram* prg;
-    uint32_t bindings[2]; // the array a slot's texture is in, or the texture's id
-    uint32_t textures[2]; // ids, or NO_TEXTURE to leave what the slot has
+    uint32_t bindings[SHADER_MAX_TEXTURES]; // a texture's id, the array it is in, a framebuffer or NO_TEXTURE
+    TextureSampler samplers[SHADER_MAX_TEXTURES];
+    struct XYWidthHeight viewport, scissor;
+    uint8_t depth_test_and_mask;
+    bool decal_mode;
     bool alpha_blend;
+    float primDepth, alphaThreshold; // negative when the shader reads neither
     float lodParams[4];
     float lodMax; // 0 without mipmaps
+
+    bool operator==(const BatchState&) const noexcept = default;
 };
 
 struct TriangleBatch {
     BatchState state;
-    std::unique_ptr<float[]> vertices;
-    size_t numFloats, numTris;
+    uint32_t textures[SHADER_MAX_TEXTURES]; // one for each binding that is a texture or an array
+    GfxClipParameters clip;
+    size_t numFloats; // after a vertex's position
+    size_t numVertices, numIndices;
+    size_t vertexRoom, indexRoom;
+    std::vector<VertexSource> sources;
+    std::vector<float> floats;
+    std::vector<uint16_t> indices;
+    std::vector<std::array<float, 4>> corners; // the positions of rectangles, by VertexSource::position[0]
+};
+
+struct Transform {
+    float m[4][4];
+};
+
+// A matrix command of the list, for Draw to run again with replacements
+struct MatrixStep {
+    enum class Kind : uint8_t { Load, Pop, Transform, Shade } kind;
+    bool projection, load, push; // Load
+    uint32_t count;              // Pop
+    float fitX;                  // Transform
+    const int32_t* addr;         // Load
+    float matrix[4][4];          // Load, when nothing replaces it
+};
+
+// Vertices with lighting or fog, whose colors and texture coordinates depend on the matrices
+struct ShadedLoad {
+    const F3DVtx* moving;
+    uint32_t first, count;
+    uint32_t geometry_mode;
+    int16_t fog_mul, fog_offset;
+    uint16_t scaleS, scaleT;
+    uint8_t numLights;
+    F3DLight_t lookat[2];
+    F3DLight lights[MAX_LIGHTS + 1];
+};
+
+struct ShadedEmit {
+    uint32_t shaded, setup;
+    TriangleBatch* batch;
+    uint16_t vertex;
+};
+
+struct MovingEmit {
+    const F3DVtx* from;
+    TriangleBatch* batch;
+    uint16_t vertex;
+};
+
+// A texture rectangle's corners for one Draw, in its command's units
+struct MovedRectangle {
+    const void* cmd;
+    int32_t ulx, uly, lrx, lry;
+};
+
+struct DrawnRectangle {
+    MovedRectangle command; // its cmd is null unless it is a texture rectangle
+    int16_t uls, ult, dsdx, dtdy;
+    bool flip;
+    uint32_t setup; // in the pass's setups
+    int32_t ulx, uly, lrx, lry;
+    uint32_t halfWidth, halfHeight;
+    bool fitted;
+    float gameAspectRatio, aspectRatio;
+    TriangleBatch* batch;
+    uint16_t corners[4]; // in the batch: upper left, lower left, lower right, upper right
+};
+
+struct FramebufferStep {
+    size_t batch; // the one it comes before
+    std::function<void()> run;
+};
+
+struct RecordedPass {
+    std::vector<std::span<const std::byte>> movingVertices; // set before Record: positions that change between Draws
+
+    std::vector<std::unique_ptr<TriangleBatch>> batches;
+    size_t numBatches = 0;
+    std::vector<FramebufferStep> framebufferSteps;
+    std::vector<Transform> transforms; // model to clip space
+    std::vector<MatrixStep> matrixSteps;
+    std::vector<ShadedLoad> shadedLoads;
+    std::vector<F3DVtx> shadedSources;
+    std::vector<LoadedVertex> shadedVertices;
+    std::vector<ShadedEmit> shadedEmits;
+    std::vector<MovingEmit> movingEmits;
+    std::vector<DrawnRectangle> rectangles;
+    std::vector<DrawSetup> setups;  // of shaded vertices and rectangles
+    uint32_t shaderCacheClears = 0; // the mShaderCacheClears when its programs were looked up
 };
 
 struct FBInfo {
@@ -474,6 +585,10 @@ class Interpreter {
     void StartFrame();
     void RunGuiOnly();
     void Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_replacements);
+    void Record(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_replacements, RecordedPass& pass);
+    bool Draw(RecordedPass& pass, const std::unordered_map<Mtx*, MtxF>& mtx_replacements,
+              std::span<const MovedRectangle> rectangles);
+    void SetDrawThread(std::function<void(const std::function<void()>&)> run);
     void EndFrame();
     void HandleWindowEvents();
     bool IsFrameReady();
@@ -507,12 +622,16 @@ class Interpreter {
 
     // private: TODO make these private
     void Flush();
+    void OnDrawThread(const std::function<void()>& call);
     ShaderProgram* LookupOrCreateShaderProgram(uint64_t id0, uint64_t id1);
     ColorCombiner* LookupOrCreateColorCombiner(const ColorCombinerKey& key);
     void ShaderCacheClear();
     void TextureCacheClear();
+    void ClearTextures();
+    void RetireTexture(uint32_t id, bool layered);
     std::shared_ptr<Ship::IResource> ResolveResourceCached(const char* path);
     bool TextureCacheLookup(int i, const TextureCacheKey& key);
+    void TextureCacheAdd(int i, const TextureCacheKey& key);
     void TextureCacheDelete(const uint8_t* origAddr);
     void ImportTextureRgba16(int tile, bool importReplacement);
     void ImportTextureRgba32(int tile, bool importReplacement);
@@ -530,8 +649,10 @@ class Interpreter {
     void UploadBaseTexture(const uint8_t* rgba32Buf, uint32_t width, uint32_t height);
     void UploadMipChain(uint32_t baseTile, uint32_t baseWidth, uint32_t baseHeight);
     void ImportTexture(int i, int tile, bool importReplacement);
+    void DecodeTexture(int tile, uint32_t tmemIndex, uint32_t texFlags, bool importReplacement);
     void ImportTextureMask(int i, int tile);
-    void CalculateNormalDir(const F3DLight_t*, float coeffs[3]);
+    void UploadTextureMask(int tile, const uint8_t* mask);
+    static void CalculateNormalDir(const RSP& rsp, const F3DLight_t*, float coeffs[3]);
     // Opt-in memoization of OTR texture-path resolution, keyed by display-list
     // pointer and dropped with the texture cache. Safe for ports whose display
     // lists carry stable path pointers; off by default.
@@ -539,14 +660,33 @@ class Interpreter {
     void SetMipmapsEnabled(bool enabled);
 
     void GfxSpMatrix(uint8_t params, const int32_t* addr);
+    static void LoadMatrix(RSP& rsp, const MatrixStep& step, const float matrix[4][4]);
     void GfxSpPopMatrix(uint32_t count);
+    static void PopMatrix(RSP& rsp, uint32_t count);
+    uint32_t CurrentTransform();
+    static void AddTransform(const RSP& rsp, float fitX, std::vector<Transform>& transforms);
     void GfxSpVertex(size_t numVertices, size_t destIndex, const F3DVtx* vertices);
+    bool AreMoving(const F3DVtx* vertices) const;
+    void KeepShadedLoad(size_t numVertices, const F3DVtx* vertices, bool moving);
+    static void ShadeVertices(RSP& rsp, size_t numVertices, LoadedVertex* to, const F3DVtx* vertices);
+    void GetClipPosition(const LoadedVertex& vertex, float clip[4]) const;
     void GfxSpModifyVertex(uint16_t vtxIdx, uint8_t where, uint32_t val);
     void GfxSpTri1(uint8_t vtx1Idx, uint8_t vtx2Idx, uint8_t vtx3Idx, bool isRect);
     void UpdateDrawSetup(bool isRect);
     void EmitTriangle(LoadedVertex* const vertices[3]);
-    void SelectBatch(const BatchState& state, bool anyOrder);
-    void DrawBatch(TriangleBatch& batch);
+    uint16_t EmitVertex(TriangleBatch& batch, const LoadedVertex& vertex);
+    void EmitAlteredTriangle(TriangleBatch& batch, LoadedVertex* const vertices[3]);
+    void SelectBatch(const BatchState& state, const uint32_t textures[SHADER_MAX_TEXTURES], bool anyOrder);
+    void ChangeFramebuffer(std::function<void()> change);
+    void SetTarget(int fb, float noiseScale);
+    void MovePass(RecordedPass& pass, const std::unordered_map<Mtx*, MtxF>& mtx_replacements,
+                  std::span<const MovedRectangle> rectangles);
+    void DrawPass(const RecordedPass& pass);
+    bool WriteVertices(const RecordedPass& pass, const TriangleBatch& batch, float* to);
+    void DrawBatch(const RecordedPass& pass, const TriangleBatch& batch);
+    void StartDrawToFramebuffer(int fb, float noiseScale);
+    void StartPass();
+    void EndPass();
     bool CanLayerTexture(int slot, uint32_t tile) const;
     void GfxSpGeometryMode(uint32_t clear, uint32_t set);
     void GfxSpExtraGeometryMode(uint32_t clear, uint32_t set);
@@ -572,6 +712,8 @@ class Interpreter {
     void GfxDpSetBlendColor(uint8_t r, uint8_t g, uint8_t b, uint8_t a);
     void GfxDpSetFillColor(uint32_t pickedColor);
     void GfxDrawRectangle(int32_t ulx, int32_t uly, int32_t lrx, int32_t lry);
+    static void PlaceRectangle(const DrawnRectangle& rect, float corners[4][2]);
+    uint32_t KeepSetup();
     void GfxDpTextureRectangle(int32_t ulx, int32_t uly, int32_t lrx, int32_t lry, uint8_t tile, int16_t uls,
                                int16_t ult, int16_t dsdx, int16_t dtdy, bool flip);
     void GfxDpImageRectangle(int32_t tile, int32_t w, int32_t h, int32_t ulx, int32_t uly, int16_t uls, int16_t ult,
@@ -588,11 +730,13 @@ class Interpreter {
 
     void AdjustWidthHeightForScale(uint32_t& width, uint32_t& height, uint32_t nativeWidth,
                                    uint32_t nativeHeight) const;
+    bool FitsAspectRatio() const;
     float AdjXForAspectRatio(float x) const;
     void AdjustVIewportOrScissor(XYWidthHeight* area);
     void CalcAndSetViewport(const F3DVp_t* viewport);
 
     void SpReset();
+    static void ResetRsp(RSP& rsp);
     void* SegAddr(uintptr_t w1);
 
     static const char* CCMUXtoStr(uint32_t ccmux);
@@ -604,8 +748,10 @@ class Interpreter {
     static void MatrixMul(float res[4][4], const float a[4][4], const float b[4][4]);
 
     RSP* mRsp;
+    RSP* mDrawRsp; // MovePass's
     RDP* mRdp;
-    RenderingState mRenderingState{};
+    RenderingState mRenderingState{}; // what mRapi was last given
+    TextureCacheNode* mTextures[SHADER_MAX_TEXTURES]{};
 
     GfxTextureCache mTextureCache{};
     std::unordered_map<const void*, std::shared_ptr<Ship::IResource>> mResolvedResourceCache;
@@ -619,8 +765,8 @@ class Interpreter {
     bool mTextureFbSelected = false; // Slot 0 holds a framebuffer's texture (gDPSetTextureImageFB), not mTextures[0]'s
     DrawSetup mDraw{};
     bool mDrawSetupDirty = true;
-    bool mTextureFbBound = false; // Slot 0 samples a framebuffer, selected either way
-    TextureArraySampler mImportSampler{};
+    int mTextureFb = -1; // the framebuffer slot 0 samples, selected either way
+    TextureSampler mImportSampler{};
     uint32_t mImportTile = 0;
     std::vector<uint8_t> mMipDecodeBuffer;
     std::vector<uint8_t> mMipLevelBuffer;
@@ -647,10 +793,30 @@ class Interpreter {
 
     unsigned int mMsaaLevel = 1;
     bool mDroppedFrame{};
-    TriangleBatch mBatches[MAX_BATCHES]{}; // [0, mNumBatches) are open, and triangles go to mBatch
-    int mNumBatches{};
-    int mBatch{};
+    RecordedPass mRunPass;
+    RecordedPass* mPass{};   // the one being recorded
+    size_t mFirstOpen{};     // its batches from here on can take more triangles
+    TriangleBatch* mBatch{}; // the open one that triangles go to
     bool mBatchesAnyOrder{};
+    uint32_t mEmitSerial{};
+    uint32_t mSetupSerial{}; // the mEmitSerial that the last of its setups is from
+    bool mTransformDirty = true;
+    float mTransformFitX{};
+    GfxClipParameters mClip{}; // of what is being drawn to
+
+    std::function<void(const std::function<void()>&)> mDrawThread;
+    std::atomic<bool> mClearTextures{}, mClearShaders{}, mMipmapsWanted{ true };
+    std::atomic<uint32_t> mShaderCacheClears{};
+    uint32_t mRecordSerial{};
+    struct RetiredTexture {
+        uint32_t id;
+        bool layered;
+        uint32_t record; // the mRecordSerial that can still draw it
+    };
+    std::vector<RetiredTexture> mRetiredTextures;
+
+    std::vector<TextureSampler> mTextureSamplers; // [texture id], for those outside an array
+    std::vector<uint16_t> mNearIndices;
     GfxWindowBackend* mWapi = nullptr;
     GfxRenderingAPI* mRapi = nullptr;
     std::shared_ptr<GfxDebugger> mGfxDebugger;

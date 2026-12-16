@@ -197,7 +197,7 @@ void GfxRenderingAPIMetal::Init() {
     autorelease_pool->release();
 }
 
-struct GfxClipParameters GfxRenderingAPIMetal::GetClipParameters() {
+struct GfxClipParameters GfxRenderingAPIMetal::GetClipParameters(int fb_id) {
     return { true, false };
 }
 
@@ -545,7 +545,16 @@ void GfxRenderingAPIMetal::SetUseAlpha(bool use_alpha) {
     // Already part of the pipeline state from shader info
 }
 
-void GfxRenderingAPIMetal::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {
+float* GfxRenderingAPIMetal::MapVertices(size_t numVertices, size_t floatsPerVertex, size_t numIndices) {
+    mMappedVertexBytes = numVertices * floatsPerVertex * sizeof(float);
+    MTL::Buffer* buffer = mVertexBufferPool[mCurrentVertexBufferPoolIndex];
+    return reinterpret_cast<float*>((char*)buffer->contents() + mCurrentVertexBufferOffset);
+}
+
+void GfxRenderingAPIMetal::DrawTriangles(const uint16_t* indices, size_t numIndices) {
+    if (numIndices == 0) {
+        return;
+    }
     NS::AutoreleasePool* autorelease_pool = NS::AutoreleasePool::alloc()->init();
     bool textures_changed = false;
 
@@ -575,7 +584,7 @@ void GfxRenderingAPIMetal::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, si
         current_framebuffer.mLastZmodeDecal = mCurrentZmodeDecal;
 
         current_framebuffer.mCommandEncoder->setTriangleFillMode(MTL::TriangleFillModeFill);
-        current_framebuffer.mCommandEncoder->setCullMode(MTL::CullModeNone);
+        current_framebuffer.mCommandEncoder->setCullMode(MTL::CullModeBack);
         current_framebuffer.mCommandEncoder->setFrontFacingWinding(MTL::WindingCounterClockwise);
 
         // SSDB = SlopeScaledDepthBias 120 leads to -2 at 240p which is the same as N64 mode which has very little
@@ -598,7 +607,9 @@ void GfxRenderingAPIMetal::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, si
     }
 
     MTL::Buffer* vertex_buffer = mVertexBufferPool[mCurrentVertexBufferPoolIndex];
-    memcpy((char*)vertex_buffer->contents() + mCurrentVertexBufferOffset, buf_vbo, sizeof(float) * buf_vbo_len);
+    const size_t indexBytes = numIndices * sizeof(uint16_t);
+    const size_t indexOffset = mCurrentVertexBufferOffset + mMappedVertexBytes;
+    memcpy((char*)vertex_buffer->contents() + indexOffset, indices, indexBytes);
 
     if (!current_framebuffer.mHasBoundVertexShader) {
         current_framebuffer.mCommandEncoder->setVertexBuffer(vertex_buffer, 0, 0);
@@ -651,8 +662,9 @@ void GfxRenderingAPIMetal::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, si
         current_framebuffer.mCommandEncoder->setRenderPipelineState(pipeline_state);
     }
 
-    current_framebuffer.mCommandEncoder->drawPrimitives(MTL::PrimitiveTypeTriangle, 0.f, buf_vbo_num_tris * 3);
-    mCurrentVertexBufferOffset += sizeof(float) * buf_vbo_len;
+    current_framebuffer.mCommandEncoder->drawIndexedPrimitives(MTL::PrimitiveTypeTriangle, numIndices,
+                                                               MTL::IndexTypeUInt16, vertex_buffer, indexOffset);
+    mCurrentVertexBufferOffset = (indexOffset + indexBytes + 3) & ~(size_t)3;
 
     autorelease_pool->release();
 }

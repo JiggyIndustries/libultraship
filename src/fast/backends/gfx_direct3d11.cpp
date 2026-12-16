@@ -1,5 +1,6 @@
 #ifdef ENABLE_DX11
 
+#include <algorithm>
 #include <cstdio>
 #include <vector>
 #include <cmath>
@@ -264,7 +265,7 @@ void GfxRenderingAPIDX11::Init() {
 
     vertex_buffer_desc.Usage = D3D11_USAGE_DYNAMIC;
     vertex_buffer_desc.ByteWidth = VERTEX_BUFFER_SIZE;
-    vertex_buffer_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    vertex_buffer_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER;
     vertex_buffer_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     vertex_buffer_desc.MiscFlags = 0;
 
@@ -376,7 +377,7 @@ const char* GfxRenderingAPIDX11::GetName() {
     return "DirectX 11";
 }
 
-struct GfxClipParameters GfxRenderingAPIDX11::GetClipParameters() {
+struct GfxClipParameters GfxRenderingAPIDX11::GetClipParameters(int fb_id) {
     return { true, false };
 }
 
@@ -804,7 +805,39 @@ void GfxRenderingAPIDX11::SetUseAlpha(bool use_alpha) {
     // Already part of the pipeline state from shader info
 }
 
-void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {
+float* GfxRenderingAPIDX11::MapVertices(size_t numVertices, size_t floatsPerVertex, size_t numIndices) {
+    const UINT stride = floatsPerVertex * sizeof(float);
+    const UINT size = numVertices * stride + std::max(numIndices * sizeof(uint16_t), 4 * sizeof(float));
+    // DrawIndexed takes a first vertex, so each batch starts on a multiple of its stride
+    UINT start = (mVertexBufferOffset + stride - 1) / stride * stride;
+    // Discard only when the ring wraps. A discard per batch, hundreds a frame, made Map stall every few seconds.
+    D3D11_MAP mapType = D3D11_MAP_WRITE_NO_OVERWRITE;
+    if (start + size > VERTEX_BUFFER_SIZE) {
+        start = 0;
+        mapType = D3D11_MAP_WRITE_DISCARD;
+    }
+    D3D11_MAPPED_SUBRESOURCE ms;
+    ZeroMemory(&ms, sizeof(D3D11_MAPPED_SUBRESOURCE));
+    if (FAILED(mContext->Map(mVertexBuffer.Get(), 0, mapType, 0, &ms))) {
+        return nullptr;
+    }
+    mMapped = (uint8_t*)ms.pData + start;
+    mVertexBufferOffset = start;
+    mMappedVertices = numVertices;
+    mMappedStride = stride;
+    return reinterpret_cast<float*>(mMapped);
+}
+
+void GfxRenderingAPIDX11::DrawTriangles(const uint16_t* indices, size_t numIndices) {
+    const uint32_t stride = mMappedStride;
+    const UINT firstVertex = mVertexBufferOffset / stride;
+    const UINT indicesAt = mVertexBufferOffset + mMappedVertices * stride;
+    std::copy_n(indices, numIndices, reinterpret_cast<uint16_t*>(mMapped + mMappedVertices * stride));
+    mContext->Unmap(mVertexBuffer.Get(), 0);
+    if (numIndices == 0) {
+        return;
+    }
+    mVertexBufferOffset = indicesAt + numIndices * sizeof(uint16_t);
 
     // Decal mode picks the comparison below, so a change to it alone changes this state too
     if (mLastDepthTest != mCurrentDepthTest || mLastDepthMask != mCurrentDepthMask ||
@@ -857,7 +890,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
             ZeroMemory(&rasterizer_desc, sizeof(D3D11_RASTERIZER_DESC));
 
             rasterizer_desc.FillMode = D3D11_FILL_SOLID;
-            rasterizer_desc.CullMode = D3D11_CULL_NONE;
+            rasterizer_desc.CullMode = D3D11_CULL_BACK;
             rasterizer_desc.FrontCounterClockwise = true;
             rasterizer_desc.DepthBias = 0;
             rasterizer_desc.SlopeScaledDepthBias = mCurrentZmodeDecal ? SSDB : 0.0f;
@@ -929,30 +962,12 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
         mLodDirty = false;
     }
 
-    // Set vertex buffer data
-
-    const uint32_t stride = mShaderProgram->numFloats * sizeof(float);
-    const UINT size = buf_vbo_len * sizeof(float);
-    // Draw takes a vertex index, so each batch starts on a multiple of its stride
-    UINT start = (mVertexBufferOffset + stride - 1) / stride * stride;
-    // Discard only when the ring wraps. A discard per batch, hundreds a frame, made Map stall every few seconds.
-    D3D11_MAP mapType = D3D11_MAP_WRITE_NO_OVERWRITE;
-    if (start + size > VERTEX_BUFFER_SIZE) {
-        start = 0;
-        mapType = D3D11_MAP_WRITE_DISCARD;
-    }
-    D3D11_MAPPED_SUBRESOURCE ms;
-    ZeroMemory(&ms, sizeof(D3D11_MAPPED_SUBRESOURCE));
-    mContext->Map(mVertexBuffer.Get(), 0, mapType, 0, &ms);
-    memcpy((uint8_t*)ms.pData + start, buf_vbo, size);
-    mContext->Unmap(mVertexBuffer.Get(), 0);
-    mVertexBufferOffset = start + size;
-
     uint32_t offset = 0;
 
     if (mLastVertexBufferStride != stride) {
         mLastVertexBufferStride = stride;
         mContext->IASetVertexBuffers(0, 1, mVertexBuffer.GetAddressOf(), &stride, &offset);
+        mContext->IASetIndexBuffer(mVertexBuffer.Get(), DXGI_FORMAT_R16_UINT, 0);
     }
 
     if (mLastShaderProgram != mShaderProgram) {
@@ -972,7 +987,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
         mContext->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     }
 
-    mContext->Draw(buf_vbo_num_tris * 3, start / stride);
+    mContext->DrawIndexed(numIndices, indicesAt / sizeof(uint16_t), firstVertex);
 }
 
 void GfxRenderingAPIDX11::OnResize() {

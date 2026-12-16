@@ -145,7 +145,7 @@ class GfxRenderingAPIMetal final : public GfxRenderingAPI {
     ~GfxRenderingAPIMetal() override = default;
     const char* GetName() override;
     int GetMaxTextureSize() override;
-    GfxClipParameters GetClipParameters() override;
+    GfxClipParameters GetClipParameters(int fbId) override;
     void UnloadShader(ShaderProgram* oldPrg) override;
     void LoadShader(ShaderProgram* newPrg) override;
     ShaderProgram* CreateAndLoadNewShader(uint64_t shaderId0, uint64_t shaderId1) override;
@@ -173,7 +173,8 @@ class GfxRenderingAPIMetal final : public GfxRenderingAPI {
     void SetViewport(int x, int y, int width, int height) override;
     void SetScissor(int x, int y, int width, int height) override;
     void SetUseAlpha(bool useAlpha) override;
-    void DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) override;
+    float* MapVertices(size_t numVertices, size_t floatsPerVertex, size_t numIndices) override;
+    void DrawTriangles(const uint16_t* indices, size_t numIndices) override;
     void Init() override;
     void OnResize() override;
     void StartFrame() override;
@@ -266,6 +267,7 @@ class GfxRenderingAPIMetal final : public GfxRenderingAPI {
     int32_t mRenderTargetHeight;
     int mCurrentFramebuffer;
     size_t mCurrentVertexBufferOffset;
+    size_t mMappedVertexBytes; // the indices go after them
     FilteringMode mCurrentFilterMode = FILTER_THREE_POINT;
 
     bool mNonUniformThreadgroupSupported;

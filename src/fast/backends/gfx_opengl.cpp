@@ -45,8 +45,8 @@ const char* GfxRenderingAPIOGL::GetName() {
     return "OpenGL";
 }
 
-GfxClipParameters GfxRenderingAPIOGL::GetClipParameters() {
-    return { false, mFrameBuffers[mCurrentFrameBuffer].invertY };
+GfxClipParameters GfxRenderingAPIOGL::GetClipParameters(int fb_id) {
+    return { false, mFrameBuffers[fb_id].invertY };
 }
 
 static void VertexArraySetAttribs(ShaderProgram* prg) {
@@ -570,6 +570,7 @@ ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, u
     if (mSupportsVertexArrays) {
         glGenVertexArrays(1, &prg->vertexArray);
         glBindVertexArray(prg->vertexArray);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mOpenglVbo);
         VertexArraySetAttribs(prg);
     }
 
@@ -829,7 +830,47 @@ void GfxRenderingAPIOGL::SetUseAlpha(bool use_alpha) {
     }
 }
 
-void GfxRenderingAPIOGL::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {
+// The attributes point at the buffer's start, so a draw's vertices start on a multiple of their size.
+float* GfxRenderingAPIOGL::MapVertices(size_t numVertices, size_t floatsPerVertex, size_t numIndices) {
+    const size_t stride = floatsPerVertex * sizeof(float);
+    const size_t bytes = numVertices * stride + std::max(numIndices * sizeof(uint32_t), 4 * sizeof(float));
+    const auto align = [stride](size_t at) { return (at + stride - 1) / stride * stride; };
+    size_t at = align(mStreamAt);
+    if (mStreamMap != nullptr) {
+        if (at + bytes > (mStreamPart + 1) * (kStreamSize / kStreamParts)) {
+            at = align(NextStreamPart());
+        }
+        mMapped = mStreamMap + at;
+    } else {
+        if (at + bytes > kStreamSize) {
+            // Fresh storage: the GPU may still be reading the old
+            glBufferData(GL_ARRAY_BUFFER, kStreamSize, nullptr, GL_STREAM_DRAW);
+            at = 0;
+        }
+        mMapped = static_cast<char*>(glMapBufferRange(
+            GL_ARRAY_BUFFER, at, bytes, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT));
+    }
+    mMappedAt = at;
+    mMappedVertices = numVertices;
+    mMappedStride = stride;
+    return reinterpret_cast<float*>(mMapped);
+}
+
+void GfxRenderingAPIOGL::DrawTriangles(const uint16_t* indices, size_t numIndices) {
+    const size_t vertexBytes = mMappedVertices * mMappedStride;
+    const uint32_t first = mMappedAt / mMappedStride;
+    uint32_t* to = reinterpret_cast<uint32_t*>(mMapped + vertexBytes);
+    for (size_t i = 0; i < numIndices; i++) {
+        to[i] = first + indices[i];
+    }
+    if (mStreamMap == nullptr) {
+        glUnmapBuffer(GL_ARRAY_BUFFER);
+    }
+    if (numIndices == 0) {
+        return;
+    }
+    mStreamAt = mMappedAt + vertexBytes + numIndices * sizeof(uint32_t);
+
     // Decal mode picks the comparison below, so a change to it alone changes this state too
     if (mCurrentDepthTest != mLastDepthTest || mCurrentDepthMask != mLastDepthMask ||
         mCurrentZmodeDecal != mLastZmodeDecal) {
@@ -883,38 +924,8 @@ void GfxRenderingAPIOGL::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
 
     SetPerDrawUniforms();
 
-    // printf("flushing %d tris\n", buf_vbo_num_tris);
-    const size_t stride = buf_vbo_len / (3 * buf_vbo_num_tris);
-    glDrawArrays(GL_TRIANGLES, StreamVertices(buf_vbo, buf_vbo_len, stride), 3 * buf_vbo_num_tris);
-}
-
-// Returns the first vertex's index. The attributes point at the buffer's start, so a draw starts on a multiple of its
-// stride.
-size_t GfxRenderingAPIOGL::StreamVertices(const float* vertices, size_t count, size_t stride) {
-    const size_t strideBytes = stride * sizeof(float);
-    const size_t bytes = count * sizeof(float);
-    const auto align = [strideBytes](size_t at) { return (at + strideBytes - 1) / strideBytes * strideBytes; };
-    size_t at = align(mStreamAt);
-    if (mStreamMap != nullptr) {
-        if (at + bytes > (mStreamPart + 1) * (kStreamSize / kStreamParts)) {
-            at = align(NextStreamPart());
-        }
-        memcpy(mStreamMap + at, vertices, bytes);
-    } else {
-        if (at + bytes > kStreamSize) {
-            // Fresh storage: the GPU may still be reading the old
-            glBufferData(GL_ARRAY_BUFFER, kStreamSize, nullptr, GL_STREAM_DRAW);
-            at = 0;
-        }
-        void* to = glMapBufferRange(GL_ARRAY_BUFFER, at, bytes,
-                                    GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
-        if (to != nullptr) {
-            memcpy(to, vertices, bytes);
-            glUnmapBuffer(GL_ARRAY_BUFFER);
-        }
-    }
-    mStreamAt = at + bytes;
-    return at / strideBytes;
+    glDrawRangeElements(GL_TRIANGLES, first, first + mMappedVertices - 1, numIndices, GL_UNSIGNED_INT,
+                        reinterpret_cast<void*>(mMappedAt + vertexBytes));
 }
 
 size_t GfxRenderingAPIOGL::NextStreamPart() {
@@ -965,10 +976,12 @@ void GfxRenderingAPIOGL::Init() {
     glGenVertexArrays(1, &mOpenglVao);
     glBindVertexArray(mOpenglVao);
 #endif
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mOpenglVbo); // holds the indices too
 
 #ifndef USE_OPENGLES // not supported on gles
     glEnable(GL_DEPTH_CLAMP);
 #endif
+    glEnable(GL_CULL_FACE); // the back, which is clockwise
     glDepthFunc(GL_LEQUAL);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
@@ -1030,6 +1043,11 @@ int GfxRenderingAPIOGL::CreateFramebuffer() {
 
     size_t i = mFrameBuffers.size();
     mFrameBuffers.resize(i + 1);
+
+    // Grown here, since growing it during a draw would move it under a Record on another thread
+    if (clrbuf >= textures.size()) {
+        textures.resize((size_t)clrbuf + 1);
+    }
 
     mFrameBuffers[i].fbo = fbo;
     mFrameBuffers[i].clrbuf = clrbuf;

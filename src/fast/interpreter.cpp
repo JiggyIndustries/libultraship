@@ -11,7 +11,9 @@
 #include <dlfcn.h>
 #endif
 
+#include <algorithm>
 #include <any>
+#include <bit>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -73,6 +75,9 @@ std::stack<std::string> currentDir;
 
 namespace Fast {
 
+static constexpr uint32_t ALPHA_BYTE =
+    std::endian::native == std::endian::little ? 0xFF000000 : 0x000000FF; // of an RGBA
+
 static UcodeHandlers ucode_handler_index = ucode_f3dex2;
 
 const static uint32_t f3dex2AttrHandler[] = {
@@ -111,15 +116,15 @@ static std::string GetPathWithoutFileName(char* filePath) {
     return filePath;
 }
 
-constexpr size_t MAX_TRI_BUFFER = 256;
-
 Interpreter::Interpreter() {
     mRsp = new RSP();
+    mDrawRsp = new RSP();
     mRdp = new RDP();
 }
 
 Interpreter::~Interpreter() {
     delete mRsp;
+    delete mDrawRsp;
     delete mRdp;
 }
 
@@ -132,32 +137,131 @@ void GfxSetInstance(std::shared_ptr<Interpreter> gfx) {
 // N64 prim_depth is 15-bit (0 near, 0x7FFF far).
 static constexpr float N64_PRIM_DEPTH_MAX = 32767.0f;
 
+// Nothing more goes into the open batches.
 void Interpreter::Flush() {
-    for (int i = 0; i < mNumBatches; i++) {
-        DrawBatch(mBatches[i]);
-    }
-    mNumBatches = 0;
+    mFirstOpen = mPass->numBatches;
     mDrawSetupDirty = true;
 }
 
-void Interpreter::DrawBatch(TriangleBatch& batch) {
-    if (batch.numTris == 0) {
-        return;
-    }
-    const BatchState& state = batch.state;
-    if (state.prg != mRenderingState.mShaderProgram) {
-        mRapi->UnloadShader(mRenderingState.mShaderProgram);
-        mRapi->LoadShader(state.prg);
-        mRenderingState.mShaderProgram = state.prg;
-    }
-    for (int i = 0; i < 2; i++) {
-        if (state.textures[i] != NO_TEXTURE) {
-            mRapi->SelectTexture(i, state.textures[i]);
+// Returns whether any of the batch can be in view.
+bool Interpreter::WriteVertices(const RecordedPass& pass, const TriangleBatch& batch, float* to) {
+    float mtx[4][4];
+    uint32_t transform = NO_TRANSFORM;
+    const float* floats = batch.floats.data();
+    const size_t numFloats = batch.numFloats;
+    uint32_t inside = 0; // a bit for each side of the view some vertex is inside of
+    bool beyond = false;
+    for (size_t i = 0; i < batch.numVertices; i++, floats += numFloats, to += 4 + numFloats) {
+        const VertexSource& source = batch.sources[i];
+        float clip[4];
+        if (source.transform == NO_TRANSFORM) {
+            memcpy(clip, batch.corners[source.position[0]].data(), sizeof(clip));
+        } else {
+            if (source.transform != transform) {
+                transform = source.transform;
+                memcpy(mtx, pass.transforms[transform].m, sizeof(mtx));
+            }
+            // Compilers turn this into one vector operation per row
+            const float x = source.position[0], y = source.position[1], z = source.position[2];
+            for (int k = 0; k < 4; k++) {
+                clip[k] = x * mtx[0][k] + y * mtx[1][k] + z * mtx[2][k] + mtx[3][k];
+            }
+        }
+        const float w = clip[3];
+        inside |= !(clip[0] < -w) | !(clip[0] > w) << 1 | !(clip[1] < -w) << 2 | !(clip[1] > w) << 3;
+        beyond |= clip[2] > w;
+        if (batch.clip.invertY) {
+            clip[1] = -clip[1];
+        }
+        if (batch.clip.z_is_from_0_to_1) {
+            clip[2] = (clip[2] + w) / 2.0f;
+        }
+        memcpy(to, clip, sizeof(clip));
+        // In fours, which can run past this vertex into the next one or the spare floats
+        for (size_t k = 0; k < numFloats; k += 4) {
+            memcpy(to + 4 + k, floats + k, 4 * sizeof(float));
         }
     }
-    if (state.alpha_blend != mRenderingState.alpha_blend) {
+    mNearIndices.clear();
+    if (inside != 0b1111) {
+        return false;
+    }
+    if (beyond) {
+        // The backends that clamp depth would draw what is wholly beyond the far plane
+        const auto isBeyond = [&](uint16_t index) {
+            const VertexSource& source = batch.sources[index];
+            if (source.transform == NO_TRANSFORM) {
+                return batch.corners[source.position[0]][2] > batch.corners[source.position[0]][3];
+            }
+            const auto& m = pass.transforms[source.transform].m;
+            const float x = source.position[0], y = source.position[1], z = source.position[2];
+            return x * m[0][2] + y * m[1][2] + z * m[2][2] + m[3][2] >
+                   x * m[0][3] + y * m[1][3] + z * m[2][3] + m[3][3];
+        };
+        for (size_t i = 0; i < batch.numIndices; i += 3) {
+            const uint16_t* triangle = &batch.indices[i];
+            if (!isBeyond(triangle[0]) || !isBeyond(triangle[1]) || !isBeyond(triangle[2])) {
+                mNearIndices.insert(mNearIndices.end(), triangle, triangle + 3);
+            }
+        }
+        return !mNearIndices.empty();
+    }
+    return true;
+}
+
+void Interpreter::DrawBatch(const RecordedPass& pass, const TriangleBatch& batch) {
+    float* vertices = mRapi->MapVertices(batch.numVertices, 4 + batch.numFloats, batch.numIndices);
+    if (vertices == nullptr) {
+        return;
+    }
+    if (!WriteVertices(pass, batch, vertices)) {
+        mRapi->DrawTriangles(nullptr, 0);
+        return;
+    }
+    const std::vector<uint16_t>& indices = mNearIndices.empty() ? batch.indices : mNearIndices;
+
+    const BatchState& state = batch.state;
+    RenderingState& current = mRenderingState;
+    if (state.prg != current.mShaderProgram) {
+        mRapi->UnloadShader(current.mShaderProgram);
+        mRapi->LoadShader(state.prg);
+        current.mShaderProgram = state.prg;
+    }
+    for (int i = 0; i < SHADER_MAX_TEXTURES; i++) {
+        const TextureSampler& sampler = state.samplers[i];
+        if (state.bindings[i] == NO_TEXTURE) {
+            continue;
+        }
+        if (batch.textures[i] == NO_TEXTURE) {
+            mRapi->SelectTextureFb(state.bindings[i] & ~FRAMEBUFFER_BINDING);
+            mRapi->SetSamplerParameters(i, sampler.linear_filter, sampler.cms, sampler.cmt);
+            continue;
+        }
+        mRapi->SelectTexture(i, batch.textures[i]);
+        if (!sampler.layered && mTextureSamplers[batch.textures[i]] != sampler) {
+            mTextureSamplers[batch.textures[i]] = sampler;
+            mRapi->SetSamplerParameters(i, sampler.linear_filter, sampler.cms, sampler.cmt);
+        }
+    }
+    if (state.depth_test_and_mask != current.depth_test_and_mask) {
+        current.depth_test_and_mask = state.depth_test_and_mask;
+        mRapi->SetDepthTestAndMask((state.depth_test_and_mask & 1) != 0, (state.depth_test_and_mask & 2) != 0);
+    }
+    if (state.decal_mode != current.decal_mode) {
+        current.decal_mode = state.decal_mode;
+        mRapi->SetZmodeDecal(state.decal_mode);
+    }
+    if (state.viewport != current.viewport) {
+        current.viewport = state.viewport;
+        mRapi->SetViewport(state.viewport.x, state.viewport.y, state.viewport.width, state.viewport.height);
+    }
+    if (state.scissor != current.scissor) {
+        current.scissor = state.scissor;
+        mRapi->SetScissor(state.scissor.x, state.scissor.y, state.scissor.width, state.scissor.height);
+    }
+    if (state.alpha_blend != current.alpha_blend) {
+        current.alpha_blend = state.alpha_blend;
         mRapi->SetUseAlpha(state.alpha_blend);
-        mRenderingState.alpha_blend = state.alpha_blend;
     }
     if (state.lodMax != 0.0f &&
         (state.lodMax != mLodMax || memcmp(state.lodParams, mLodParams, sizeof(mLodParams)) != 0)) {
@@ -165,47 +269,113 @@ void Interpreter::DrawBatch(TriangleBatch& batch) {
         memcpy(mLodParams, state.lodParams, sizeof(mLodParams));
         mRapi->SetCurrentLod(mLodParams, mLodMax);
     }
-    mRapi->SetCurrentPrimDepth((float)mRdp->prim_depth / N64_PRIM_DEPTH_MAX);
-    mRapi->DrawTriangles(batch.vertices.get(), batch.numFloats, batch.numTris);
-    batch.numFloats = batch.numTris = 0;
+    if (state.alphaThreshold >= 0.0f && state.alphaThreshold != mAlphaThreshold) {
+        mAlphaThreshold = state.alphaThreshold;
+        mRapi->SetCurrentAlphaThreshold(mAlphaThreshold);
+    }
+    if (state.primDepth >= 0.0f) {
+        mRapi->SetCurrentPrimDepth(state.primDepth);
+    }
+    mRapi->DrawTriangles(indices.data(), mNearIndices.empty() ? batch.numIndices : indices.size());
 }
 
-// Batches that can be drawn in any order stay open side by side. Any other draws them first.
-void Interpreter::SelectBatch(const BatchState& state, bool anyOrder) {
-    const auto fits = [&state](const BatchState& other) {
-        return other.prg == state.prg && other.bindings[0] == state.bindings[0] &&
-               other.bindings[1] == state.bindings[1] && other.alpha_blend == state.alpha_blend &&
-               other.lodMax == state.lodMax && memcmp(other.lodParams, state.lodParams, sizeof(state.lodParams)) == 0;
-    };
-    if (mNumBatches > 0 && anyOrder == mBatchesAnyOrder) {
-        if (fits(mBatches[mBatch].state)) {
+// Without room for a rectangle
+static bool IsFull(const TriangleBatch& batch) {
+    return batch.numVertices + 4 > MAX_BATCH_VERTICES || batch.numIndices + 12 > MAX_BATCH_INDICES;
+}
+
+static void MeasureRoom(TriangleBatch& batch) {
+    // EmitVertex copies floats in fours, so there have to be some to spare
+    const size_t ofFloats = batch.numFloats == 0 ? batch.sources.size() : batch.floats.size() / batch.numFloats;
+    batch.vertexRoom = std::min(batch.sources.size(), ofFloats > 4 ? ofFloats - 4 : 0);
+    batch.indexRoom = batch.indices.size();
+}
+
+static void MakeRoom(TriangleBatch& batch) {
+    if (batch.numVertices + 3 > batch.vertexRoom) {
+        const size_t vertices = std::max<size_t>(64, 2 * batch.numVertices);
+        batch.sources.resize(std::max(batch.sources.size(), vertices));
+        batch.floats.resize(std::max(batch.floats.size(), (vertices + 4) * batch.numFloats));
+    }
+    if (batch.numIndices + 6 > batch.indexRoom) {
+        batch.indices.resize(std::max<size_t>(192, 2 * batch.indices.size()));
+    }
+    MeasureRoom(batch);
+}
+
+// Batches that can be drawn in any order stay open side by side, until one that can't comes after them.
+void Interpreter::SelectBatch(const BatchState& state, const uint32_t textures[SHADER_MAX_TEXTURES], bool anyOrder) {
+    const auto fits = [&state](const TriangleBatch& other) { return other.state == state && !IsFull(other); };
+    auto& batches = mPass->batches;
+    if (mPass->numBatches > mFirstOpen && anyOrder == mBatchesAnyOrder) {
+        if (fits(*mBatch)) {
             return;
         }
-        for (int i = 0; anyOrder && i < mNumBatches; i++) {
-            if (fits(mBatches[i].state)) {
-                mBatch = i;
+        for (size_t i = mFirstOpen; anyOrder && i < mPass->numBatches; i++) {
+            if (fits(*batches[i])) {
+                mBatch = batches[i].get();
                 return;
             }
         }
     }
-    if (!anyOrder || !mBatchesAnyOrder || mNumBatches == MAX_BATCHES) {
+    if (!anyOrder || !mBatchesAnyOrder || mPass->numBatches - mFirstOpen == MAX_OPEN_BATCHES) {
         Flush();
     }
     mBatchesAnyOrder = anyOrder;
-    mBatch = mNumBatches++;
-    TriangleBatch& batch = mBatches[mBatch];
-    if (batch.vertices == nullptr) {
-        batch.vertices = std::make_unique<float[]>(MAX_TRI_BUFFER * (32 * 3) + 4); // EmitTriangle copies in fours
+    if (mPass->numBatches == batches.size()) {
+        batches.push_back(std::make_unique<TriangleBatch>());
     }
+    mBatch = batches[mPass->numBatches++].get();
+    TriangleBatch& batch = *mBatch;
     batch.state = state;
+    memcpy(batch.textures, textures, sizeof(batch.textures));
+    batch.clip = mClip;
+    batch.numFloats = mDraw.numFloats;
+    batch.numVertices = batch.numIndices = 0;
+    batch.corners.clear();
+    MeasureRoom(batch);
+}
+
+// Draw makes the change between the batches recorded before and after it.
+void Interpreter::ChangeFramebuffer(std::function<void()> change) {
+    Flush();
+    mPass->framebufferSteps.push_back({ mPass->numBatches, std::move(change) });
+}
+
+void Interpreter::SetTarget(int fb, float noiseScale) {
+    mClip = mRapi->GetClipParameters(fb);
+    ChangeFramebuffer([this, fb, noiseScale] { StartDrawToFramebuffer(fb, noiseScale); });
+}
+
+// For a Record on another thread than Draw. run has to call what it is given on the drawing thread, and wait for it.
+void Interpreter::SetDrawThread(std::function<void(const std::function<void()>&)> run) {
+    mDrawThread = std::move(run);
+}
+
+void Interpreter::StartDrawToFramebuffer(int fb, float noiseScale) {
+    mRapi->StartDrawToFramebuffer(fb, noiseScale);
+    // Force viewport and scissor to reapply against this framebuffer, in case a previous smaller
+    // framebuffer truncated the values
+    mRenderingState.viewport = {};
+    mRenderingState.scissor = {};
+}
+
+void Interpreter::OnDrawThread(const std::function<void()>& call) {
+    if (mDrawThread) {
+        mDrawThread(call);
+    } else {
+        call();
+    }
 }
 
 ShaderProgram* Interpreter::LookupOrCreateShaderProgram(uint64_t id0, uint64_t id1) {
     ShaderProgram* prg = mRapi->LookupShader(id0, id1);
     if (prg == nullptr) {
-        mRapi->UnloadShader(mRenderingState.mShaderProgram);
-        prg = mRapi->CreateAndLoadNewShader(id0, id1);
-        mRenderingState.mShaderProgram = prg;
+        OnDrawThread([&] {
+            mRapi->UnloadShader(mRenderingState.mShaderProgram);
+            prg = mRapi->CreateAndLoadNewShader(id0, id1);
+            mRenderingState.mShaderProgram = prg;
+        });
     }
     return prg;
 }
@@ -522,12 +692,7 @@ void Interpreter::SetResolvedResourceCacheEnabled(bool enabled) {
 }
 
 void Interpreter::SetMipmapsEnabled(bool enabled) {
-    if (mMipmapsEnabled == enabled) {
-        return;
-    }
-    mMipmapsEnabled = enabled;
-    mTileState++;
-    TextureCacheClear();
+    mMipmapsWanted = enabled;
 }
 
 // Texture binds resolve the same paths every frame; skip the resource
@@ -554,8 +719,12 @@ std::shared_ptr<Ship::IResource> Interpreter::ResolveResourceCached(const char* 
 }
 
 void Interpreter::TextureCacheClear() {
+    mClearTextures = true;
+}
+
+void Interpreter::ClearTextures() {
     for (const auto& entry : mTextureCache.map) {
-        mTextureCache.free_texture_ids[entry.first.sampler.layered].push_back(entry.second.texture_id);
+        RetireTexture(entry.second.texture_id, entry.first.sampler.layered);
     }
     mTextureCache.map.clear();
     mTextureCache.lru.clear();
@@ -564,45 +733,39 @@ void Interpreter::TextureCacheClear() {
     // Rehashing invalidates all iterators, including those stored in LRU entries.
     mTextureCache.map.reserve(TEXTURE_CACHE_MAX_SIZE);
     // Null rendering-state pointers — they pointed into map nodes that are now freed.
-    std::fill(std::begin(mRenderingState.mTextures), std::end(mRenderingState.mTextures), nullptr);
+    std::fill(std::begin(mTextures), std::end(mTextures), nullptr);
+}
+
+// Its id stays taken for two more passes, since the one before and this one can still draw it.
+void Interpreter::RetireTexture(uint32_t id, bool layered) {
+    mRetiredTextures.push_back({ id, layered, mRecordSerial });
 }
 
 void Interpreter::ShaderCacheClear() {
-    mColorCombinerPool.clear();
-    mPrevCombiner = mColorCombinerPool.end();
-    mRenderingState.mShaderProgram = nullptr;
-    mRapi->ClearShaderCache();
+    mClearShaders = true;
 }
 
 bool Interpreter::TextureCacheLookup(int i, const TextureCacheKey& key) {
     if (i == 0) {
-        mTextureFbBound = false;
+        mTextureFb = -1;
     }
     TextureCacheMap::iterator it = mTextureCache.map.find(key);
-    TextureCacheNode** n = &mRenderingState.mTextures[i];
-
-    if (it != mTextureCache.map.end()) {
-        // DrawBatch selects the first two
-        if (i >= SHADER_FIRST_MASK_TEXTURE) {
-            if (*n != &*it) {
-                Flush();
-            }
-            mRapi->SelectTexture(i, it->second.texture_id);
-        }
-        *n = &*it;
-        mTextureCache.lru.splice(mTextureCache.lru.end(), mTextureCache.lru,
-                                 it->second.lru_location); // move to back
-        return true;
+    if (it == mTextureCache.map.end()) {
+        return false;
     }
+    mTextures[i] = &*it;
+    mTextureCache.lru.splice(mTextureCache.lru.end(), mTextureCache.lru, it->second.lru_location); // move to back
+    return true;
+}
 
-    Flush();
+void Interpreter::TextureCacheAdd(int i, const TextureCacheKey& key) {
     if (mTextureCache.map.size() >= TEXTURE_CACHE_MAX_SIZE) {
         // Remove the texture that was least recently used
-        it = mTextureCache.lru.front().it;
-        mTextureCache.free_texture_ids[it->first.sampler.layered].push_back(it->second.texture_id);
+        const TextureCacheMap::iterator it = mTextureCache.lru.front().it;
+        RetireTexture(it->second.texture_id, it->first.sampler.layered);
         for (int j = 0; j < SHADER_MAX_TEXTURES; j++) {
-            if (mRenderingState.mTextures[j] == &*it)
-                mRenderingState.mTextures[j] = nullptr;
+            if (mTextures[j] == &*it)
+                mTextures[j] = nullptr;
         }
         mTextureCache.map.erase(it);
         mTextureCache.lru.pop_front();
@@ -617,7 +780,7 @@ bool Interpreter::TextureCacheLookup(int i, const TextureCacheKey& key) {
         texture_id = mRapi->NewTexture();
     }
 
-    it = mTextureCache.map.insert(std::make_pair(key, TextureCacheValue())).first;
+    const auto it = mTextureCache.map.insert(std::make_pair(key, TextureCacheValue())).first;
     TextureCacheNode* node = &*it;
     node->second.texture_id = texture_id;
     node->second.lru_location = mTextureCache.lru.insert(mTextureCache.lru.end(), { it });
@@ -627,9 +790,12 @@ bool Interpreter::TextureCacheLookup(int i, const TextureCacheKey& key) {
     } else {
         mRapi->SelectTexture(i, texture_id);
         mRapi->SetSamplerParameters(i, false, 0, 0);
+        if (texture_id >= mTextureSamplers.size()) {
+            mTextureSamplers.resize(texture_id + 1);
+        }
+        mTextureSamplers[texture_id] = {};
     }
-    *n = node;
-    return false;
+    mTextures[i] = node;
 }
 
 std::string_view Interpreter::GetBaseTexturePath(std::string_view path) {
@@ -648,11 +814,11 @@ void Interpreter::TextureCacheDelete(const uint8_t* origAddr) {
         for (auto it = mTextureCache.map.begin(bucket); it != mTextureCache.map.end(bucket); ++it) {
             if (it->first.texture_addr == origAddr) {
                 for (int j = 0; j < SHADER_MAX_TEXTURES; j++) {
-                    if (mRenderingState.mTextures[j] == &*it)
-                        mRenderingState.mTextures[j] = nullptr;
+                    if (mTextures[j] == &*it)
+                        mTextures[j] = nullptr;
                 }
                 mTextureCache.lru.erase(it->second.lru_location);
-                mTextureCache.free_texture_ids[it->first.sampler.layered].push_back(it->second.texture_id);
+                RetireTexture(it->second.texture_id, it->first.sampler.layered);
                 mTextureCache.map.erase(it->first);
                 again = true;
                 break;
@@ -1642,17 +1808,13 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
     if (origAddr != nullptr && !importReplacement) {
         auto fbIt = mFbTextures.find((uintptr_t)origAddr);
         if (fbIt != mFbTextures.end()) {
-            Flush();
-            mRapi->SelectTextureFb(FrameBufferToSample(fbIt->second));
-            mTextureFbBound = true;
+            mTextureFb = FrameBufferToSample(fbIt->second);
             mRdp->textures_changed[i] = false;
             return;
         }
         // A tile out of the middle of one: the draw's UVs are offset to the tile's origin.
         if (mRdp->loaded_texture[tmemIdex].fb_tile) {
-            Flush();
-            mRapi->SelectTextureFb(FrameBufferToSample(mRdp->loaded_texture[tmemIdex].fb_id));
-            mTextureFbBound = true;
+            mTextureFb = FrameBufferToSample(mRdp->loaded_texture[tmemIdex].fb_id);
             mRdp->textures_changed[i] = false;
             return;
         }
@@ -1701,11 +1863,19 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
     if (TextureCacheLookup(i, key)) {
         return;
     }
+    OnDrawThread([&] {
+        TextureCacheAdd(i, key);
+        DecodeTexture(tile, tmemIdex, texFlags, importReplacement);
+    });
+}
+
+void Interpreter::DecodeTexture(int tile, uint32_t tmemIndex, uint32_t texFlags, bool importReplacement) {
+    const uint8_t fmt = mRdp->texture_tile[tile].fmt;
+    const uint8_t siz = mRdp->texture_tile[tile].siz;
 
     // Guard against zero-sized textures that would cause divide-by-zero
     // or GPU API errors in UploadTexture.
-    if (mRdp->texture_tile[tile].line_size_bytes == 0 || mRdp->loaded_texture[tmemIdex].size_bytes == 0 ||
-        origAddr == nullptr) {
+    if (mRdp->texture_tile[tile].line_size_bytes == 0 || mRdp->loaded_texture[tmemIndex].size_bytes == 0) {
         return;
     }
 
@@ -1801,7 +1971,13 @@ void Interpreter::ImportTextureMask(int i, int tile) {
     if (TextureCacheLookup(i, key)) {
         return;
     }
+    OnDrawThread([&] {
+        TextureCacheAdd(i, key);
+        UploadTextureMask(tile, orig_addr);
+    });
+}
 
+void Interpreter::UploadTextureMask(int tile, const uint8_t* orig_addr) {
     uint32_t width = mRdp->texture_tile[tile].line_size_bytes;
     uint32_t height = mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].orig_size_bytes /
                       mRdp->texture_tile[tile].line_size_bytes;
@@ -1861,93 +2037,134 @@ void Interpreter::MatrixMul(float res[4][4], const float a[4][4], const float b[
     memcpy(res, tmp, sizeof(tmp));
 }
 
-void Interpreter::CalculateNormalDir(const F3DLight_t* light, float coeffs[3]) {
+void Interpreter::CalculateNormalDir(const RSP& rsp, const F3DLight_t* light, float coeffs[3]) {
     float light_dir[3] = { light->dir[0] / 127.0f, light->dir[1] / 127.0f, light->dir[2] / 127.0f };
 
     Interpreter::TransposedMatrixMul(coeffs, light_dir,
-                                     mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1]);
+                                     rsp.modelview_matrix_stack[rsp.modelview_matrix_stack_size - 1]);
     Interpreter::NormalizeVector(coeffs);
 }
 
-void Interpreter::GfxSpMatrix(uint8_t parameters, const int32_t* addr) {
-    float matrix[4][4];
-
-    if (auto it = mCurMtxReplacements->find((Mtx*)addr); it != mCurMtxReplacements->end()) {
-        for (int i = 0; i < 4; i++) {
-            for (int j = 0; j < 4; j++) {
-                float v = it->second.mf[i][j];
-                int as_int = (int)(v * 65536.0f);
-                matrix[i][j] = as_int * (1.0f / 65536.0f);
-            }
-        }
-    } else {
-#ifndef GBI_FLOATS
-        // Original GBI where fixed point matrices are used
-        for (int i = 0; i < 4; i++) {
-            for (int j = 0; j < 4; j += 2) {
-                int32_t int_part = addr[i * 2 + j / 2];
-                uint32_t frac_part = addr[8 + i * 2 + j / 2];
-                matrix[i][j] = (int32_t)((int_part & 0xffff0000) | (frac_part >> 16)) / 65536.0f;
-                matrix[i][j + 1] = (int32_t)((int_part << 16) | (frac_part & 0xffff)) / 65536.0f;
-            }
-        }
-#else
-        // For a modified GBI where fixed point values are replaced with floats
-        memcpy(matrix, addr, sizeof(matrix));
-#endif
+static bool FindReplacement(const std::unordered_map<Mtx*, MtxF>& replacements, const int32_t* addr,
+                            float matrix[4][4]) {
+    const auto it = replacements.find((Mtx*)addr);
+    if (it == replacements.end()) {
+        return false;
     }
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            float v = it->second.mf[i][j];
+            int as_int = (int)(v * 65536.0f);
+            matrix[i][j] = as_int * (1.0f / 65536.0f);
+        }
+    }
+    return true;
+}
 
-    const int8_t mtx_projection = get_attr(MTX_PROJECTION);
-    const int8_t mtx_load = get_attr(MTX_LOAD);
-    const int8_t mtx_push = get_attr(MTX_PUSH);
+void Interpreter::GfxSpMatrix(uint8_t parameters, const int32_t* addr) {
+    MatrixStep& step = mPass->matrixSteps.emplace_back();
+    step.kind = MatrixStep::Kind::Load;
+    step.projection = (parameters & get_attr(MTX_PROJECTION)) != 0;
+    step.load = (parameters & get_attr(MTX_LOAD)) != 0;
+    step.push = (parameters & get_attr(MTX_PUSH)) != 0;
+    step.addr = addr;
+#ifndef GBI_FLOATS
+    // Original GBI where fixed point matrices are used
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j += 2) {
+            int32_t int_part = addr[i * 2 + j / 2];
+            uint32_t frac_part = addr[8 + i * 2 + j / 2];
+            step.matrix[i][j] = (int32_t)((int_part & 0xffff0000) | (frac_part >> 16)) / 65536.0f;
+            step.matrix[i][j + 1] = (int32_t)((int_part << 16) | (frac_part & 0xffff)) / 65536.0f;
+        }
+    }
+#else
+    // For a modified GBI where fixed point values are replaced with floats
+    memcpy(step.matrix, addr, sizeof(step.matrix));
+#endif
+    mTransformDirty = true;
 
-    if (parameters & mtx_projection) {
-        if (parameters & mtx_load) {
-            memcpy(mRsp->P_matrix, matrix, sizeof(matrix));
+    float replacement[4][4];
+    LoadMatrix(*mRsp, step, FindReplacement(*mCurMtxReplacements, addr, replacement) ? replacement : step.matrix);
+}
+
+void Interpreter::LoadMatrix(RSP& rsp, const MatrixStep& step, const float matrix[4][4]) {
+    if (step.projection) {
+        if (step.load) {
+            memcpy(rsp.P_matrix, matrix, sizeof(rsp.P_matrix));
         } else {
-            MatrixMul(mRsp->P_matrix, matrix, mRsp->P_matrix);
+            MatrixMul(rsp.P_matrix, matrix, rsp.P_matrix);
         }
     } else { // G_MTX_MODELVIEW
-        if ((parameters & mtx_push) && mRsp->modelview_matrix_stack_size < MAX_MATRIX_STACK_SIZE) {
-            ++mRsp->modelview_matrix_stack_size;
-            memcpy(mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1],
-                   mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 2], sizeof(matrix));
+        if (step.push && rsp.modelview_matrix_stack_size < MAX_MATRIX_STACK_SIZE) {
+            ++rsp.modelview_matrix_stack_size;
+            memcpy(rsp.modelview_matrix_stack[rsp.modelview_matrix_stack_size - 1],
+                   rsp.modelview_matrix_stack[rsp.modelview_matrix_stack_size - 2], sizeof(rsp.MP_matrix));
         }
-        if (parameters & mtx_load) {
-            if (mRsp->modelview_matrix_stack_size == 0)
-                ++mRsp->modelview_matrix_stack_size;
-            memcpy(mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1], matrix, sizeof(matrix));
+        if (step.load) {
+            if (rsp.modelview_matrix_stack_size == 0)
+                ++rsp.modelview_matrix_stack_size;
+            memcpy(rsp.modelview_matrix_stack[rsp.modelview_matrix_stack_size - 1], matrix, sizeof(rsp.MP_matrix));
         } else {
-            MatrixMul(mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1], matrix,
-                      mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1]);
+            MatrixMul(rsp.modelview_matrix_stack[rsp.modelview_matrix_stack_size - 1], matrix,
+                      rsp.modelview_matrix_stack[rsp.modelview_matrix_stack_size - 1]);
         }
-        mRsp->lights_changed = 1;
+        rsp.lights_changed = 1;
     }
-    MatrixMul(mRsp->MP_matrix, mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1], mRsp->P_matrix);
+    MatrixMul(rsp.MP_matrix, rsp.modelview_matrix_stack[rsp.modelview_matrix_stack_size - 1], rsp.P_matrix);
 }
 
 void Interpreter::GfxSpPopMatrix(uint32_t count) {
+    MatrixStep& step = mPass->matrixSteps.emplace_back();
+    step.kind = MatrixStep::Kind::Pop;
+    step.count = count;
+    mTransformDirty = true;
+    PopMatrix(*mRsp, count);
+}
+
+void Interpreter::PopMatrix(RSP& rsp, uint32_t count) {
     while (count--) {
-        if (mRsp->modelview_matrix_stack_size > 0) {
-            --mRsp->modelview_matrix_stack_size;
-            if (mRsp->modelview_matrix_stack_size > 0) {
-                MatrixMul(mRsp->MP_matrix, mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1],
-                          mRsp->P_matrix);
+        if (rsp.modelview_matrix_stack_size > 0) {
+            --rsp.modelview_matrix_stack_size;
+            if (rsp.modelview_matrix_stack_size > 0) {
+                MatrixMul(rsp.MP_matrix, rsp.modelview_matrix_stack[rsp.modelview_matrix_stack_size - 1], rsp.P_matrix);
             }
         }
     }
-    mRsp->lights_changed = true;
+    rsp.lights_changed = true;
+}
+
+uint32_t Interpreter::CurrentTransform() {
+    const float fitX = AdjXForAspectRatio(1.0f);
+    if (mTransformDirty || fitX != mTransformFitX) {
+        mTransformDirty = false;
+        mTransformFitX = fitX;
+        MatrixStep& step = mPass->matrixSteps.emplace_back();
+        step.kind = MatrixStep::Kind::Transform;
+        step.fitX = fitX;
+        AddTransform(*mRsp, fitX, mPass->transforms);
+    }
+    return mPass->transforms.size() - 1;
+}
+
+void Interpreter::AddTransform(const RSP& rsp, float fitX, std::vector<Transform>& transforms) {
+    Transform& transform = transforms.emplace_back();
+    memcpy(transform.m, rsp.MP_matrix, sizeof(transform.m));
+    // AdjXForAspectRatio only scales x
+    for (auto& row : transform.m) {
+        row[0] *= fitX;
+    }
+}
+
+bool Interpreter::FitsAspectRatio() const {
+    // Skip widescreen adjustment for fixed-size off-screen FBs (HUD elements,
+    // small capture buffers), or those which specify a fixed aspect ratio.
+    return !(mFbActive && mActiveFrameBuffer != mFrameBuffers.end() &&
+             (!mActiveFrameBuffer->second.resize || mActiveFrameBuffer->second.forceFixedAspect));
 }
 
 float Interpreter::AdjXForAspectRatio(float x) const {
-    // Skip widescreen adjustment for fixed-size off-screen FBs (HUD elements,
-    // small capture buffers), or those which specify a fixed aspect ratio.
-    if (mFbActive && mActiveFrameBuffer != mFrameBuffers.end() &&
-        (!mActiveFrameBuffer->second.resize || mActiveFrameBuffer->second.forceFixedAspect)) {
-        return x;
-    } else {
-        return x * mGameAspectRatio / ((float)mCurDimensions.width / (float)mCurDimensions.height);
-    }
+    return FitsAspectRatio() ? x * mGameAspectRatio / ((float)mCurDimensions.width / (float)mCurDimensions.height) : x;
 }
 
 // Scale the width and height value based on the ratio of the viewport to the native size
@@ -1968,62 +2185,114 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
     if (vertices == nullptr) {
         return;
     }
-    // AdjXForAspectRatio only scales x
-    float mtx[4][4];
-    memcpy(mtx, mRsp->MP_matrix, sizeof(mtx));
-    const float fitX = AdjXForAspectRatio(1.0f);
-    for (auto& row : mtx) {
-        row[0] *= fitX;
+    const uint32_t transform = CurrentTransform();
+    const bool moving = AreMoving(vertices);
+    const bool shaded = (mRsp->geometry_mode & (G_LIGHTING | G_FOG)) != 0;
+    const uint32_t firstShaded = mPass->shadedVertices.size();
+    if (shaded) {
+        KeepShadedLoad(n_vertices, vertices, moving);
     }
+    LoadedVertex* to = &mRsp->loaded_vertices[dest_index];
+    for (size_t i = 0; i < n_vertices; i++) {
+        for (int k = 0; k < 3; k++) {
+            to[i].source.position[k] = vertices[i].v.ob[k];
+        }
+        to[i].source.transform = transform;
+        to[i].emitted = 0;
+        to[i].changes = moving || shaded;
+        to[i].moving = moving ? &vertices[i] : nullptr;
+        to[i].shaded = shaded ? firstShaded + i : NOT_SHADED;
+    }
+    if (shaded) {
+        ShadeVertices(*mRsp, n_vertices, to, vertices);
+        return;
+    }
+    for (size_t i = 0; i < n_vertices; i++) {
+        const F3DVtx_t& v = vertices[i].v;
+        to[i].u = (short)(v.tc[0] * mRsp->texture_scaling_factor.s >> 16);
+        to[i].v = (short)(v.tc[1] * mRsp->texture_scaling_factor.t >> 16);
+        memcpy(&to[i].color, v.cn, sizeof(to[i].color));
+    }
+}
 
-    for (size_t i = 0; i < n_vertices; i++, dest_index++) {
+bool Interpreter::AreMoving(const F3DVtx* vertices) const {
+    const std::byte* at = reinterpret_cast<const std::byte*>(vertices);
+    const auto& all = mPass->movingVertices;
+    const auto after = std::upper_bound(all.begin(), all.end(), at,
+                                        [](const std::byte* at, const auto& moving) { return at < moving.data(); });
+    return after != all.begin() && at < std::prev(after)->data() + std::prev(after)->size();
+}
+
+void Interpreter::KeepShadedLoad(size_t n_vertices, const F3DVtx* vertices, bool moving) {
+    mPass->matrixSteps.emplace_back().kind = MatrixStep::Kind::Shade;
+    ShadedLoad& load = mPass->shadedLoads.emplace_back();
+    load.moving = moving ? vertices : nullptr;
+    load.first = mPass->shadedVertices.size();
+    load.count = n_vertices;
+    load.geometry_mode = mRsp->geometry_mode;
+    load.fog_mul = mRsp->fog_mul;
+    load.fog_offset = mRsp->fog_offset;
+    load.scaleS = mRsp->texture_scaling_factor.s;
+    load.scaleT = mRsp->texture_scaling_factor.t;
+    load.numLights = mRsp->current_num_lights;
+    memcpy(load.lookat, mRsp->lookat, sizeof(load.lookat));
+    memcpy(load.lights, mRsp->current_lights, sizeof(load.lights));
+    mPass->shadedSources.insert(mPass->shadedSources.end(), vertices, vertices + n_vertices);
+    mPass->shadedVertices.resize(mPass->shadedVertices.size() + n_vertices);
+}
+
+void Interpreter::GetClipPosition(const LoadedVertex& vertex, float clip[4]) const {
+    if (vertex.source.transform == NO_TRANSFORM) {
+        memcpy(clip, vertex.corner, sizeof(vertex.corner));
+        return;
+    }
+    const auto& mtx = mPass->transforms[vertex.source.transform].m;
+    const auto& ob = vertex.source.position;
+    for (int k = 0; k < 4; k++) {
+        clip[k] = ob[0] * mtx[0][k] + ob[1] * mtx[1][k] + ob[2] * mtx[2][k] + mtx[3][k];
+    }
+}
+
+void Interpreter::ShadeVertices(RSP& rsp, size_t n_vertices, LoadedVertex* to, const F3DVtx* vertices) {
+    for (size_t i = 0; i < n_vertices; i++) {
         const F3DVtx_t* v = &vertices[i].v;
         const F3DVtx_tn* vn = &vertices[i].n;
-        struct LoadedVertex* d = &mRsp->loaded_vertices[dest_index];
-
-        // Compilers turn this into one vector operation per row
-        const float ob[3] = { (float)v->ob[0], (float)v->ob[1], (float)v->ob[2] };
-        float clip[4];
-        for (int k = 0; k < 4; k++) {
-            clip[k] = ob[0] * mtx[0][k] + ob[1] * mtx[1][k] + ob[2] * mtx[2][k] + mtx[3][k];
-        }
-        const float x = clip[0], y = clip[1], z = clip[2];
-        float w = clip[3];
+        struct LoadedVertex* d = &to[i];
 
         float world_pos[3] = { 0.0 };
-        if (mRsp->geometry_mode & G_LIGHTING_POSITIONAL) {
-            float (*mtx)[4] = mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1];
+        if (rsp.geometry_mode & G_LIGHTING_POSITIONAL) {
+            float(*mtx)[4] = rsp.modelview_matrix_stack[rsp.modelview_matrix_stack_size - 1];
             world_pos[0] = v->ob[0] * mtx[0][0] + v->ob[1] * mtx[1][0] + v->ob[2] * mtx[2][0] + mtx[3][0];
             world_pos[1] = v->ob[0] * mtx[0][1] + v->ob[1] * mtx[1][1] + v->ob[2] * mtx[2][1] + mtx[3][1];
             world_pos[2] = v->ob[0] * mtx[0][2] + v->ob[1] * mtx[1][2] + v->ob[2] * mtx[2][2] + mtx[3][2];
         }
 
-        short U = v->tc[0] * mRsp->texture_scaling_factor.s >> 16;
-        short V = v->tc[1] * mRsp->texture_scaling_factor.t >> 16;
+        short U = v->tc[0] * rsp.texture_scaling_factor.s >> 16;
+        short V = v->tc[1] * rsp.texture_scaling_factor.t >> 16;
 
-        if (mRsp->geometry_mode & G_LIGHTING) {
-            if (mRsp->lights_changed) {
-                for (int i = 0; i < mRsp->current_num_lights - 1; i++) {
-                    CalculateNormalDir(&mRsp->current_lights[i].l, mRsp->current_lights_coeffs[i]);
+        if (rsp.geometry_mode & G_LIGHTING) {
+            if (rsp.lights_changed) {
+                for (int i = 0; i < rsp.current_num_lights - 1; i++) {
+                    CalculateNormalDir(rsp, &rsp.current_lights[i].l, rsp.current_lights_coeffs[i]);
                 }
                 /*static const Light_t lookat_x = {{0, 0, 0}, 0, {0, 0, 0}, 0, {127, 0, 0}, 0};
                 static const Light_t lookat_y = {{0, 0, 0}, 0, {0, 0, 0}, 0, {0, 127, 0}, 0};*/
-                CalculateNormalDir(&mRsp->lookat[0], mRsp->current_lookat_coeffs[0]);
-                CalculateNormalDir(&mRsp->lookat[1], mRsp->current_lookat_coeffs[1]);
-                mRsp->lights_changed = false;
+                CalculateNormalDir(rsp, &rsp.lookat[0], rsp.current_lookat_coeffs[0]);
+                CalculateNormalDir(rsp, &rsp.lookat[1], rsp.current_lookat_coeffs[1]);
+                rsp.lights_changed = false;
             }
 
-            int r = mRsp->current_lights[mRsp->current_num_lights - 1].l.col[0];
-            int g = mRsp->current_lights[mRsp->current_num_lights - 1].l.col[1];
-            int b = mRsp->current_lights[mRsp->current_num_lights - 1].l.col[2];
+            int r = rsp.current_lights[rsp.current_num_lights - 1].l.col[0];
+            int g = rsp.current_lights[rsp.current_num_lights - 1].l.col[1];
+            int b = rsp.current_lights[rsp.current_num_lights - 1].l.col[2];
 
-            for (int i = 0; i < mRsp->current_num_lights - 1; i++) {
+            for (int i = 0; i < rsp.current_num_lights - 1; i++) {
                 float intensity = 0;
-                if ((mRsp->geometry_mode & G_LIGHTING_POSITIONAL) && (mRsp->current_lights[i].p.unk3 != 0)) {
+                if ((rsp.geometry_mode & G_LIGHTING_POSITIONAL) && (rsp.current_lights[i].p.unk3 != 0)) {
                     // Calculate distance from the light to the vertex
-                    float dist_vec[3] = { mRsp->current_lights[i].p.pos[0] - world_pos[0],
-                                          mRsp->current_lights[i].p.pos[1] - world_pos[1],
-                                          mRsp->current_lights[i].p.pos[2] - world_pos[2] };
+                    float dist_vec[3] = { rsp.current_lights[i].p.pos[0] - world_pos[0],
+                                          rsp.current_lights[i].p.pos[1] - world_pos[1],
+                                          rsp.current_lights[i].p.pos[2] - world_pos[2] };
                     float dist_sq =
                         dist_vec[0] * dist_vec[0] + dist_vec[1] * dist_vec[1] +
                         dist_vec[2] * dist_vec[2] * 2; // The *2 comes from GLideN64, unsure of why it does it
@@ -2032,7 +2301,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
                     // Transform distance vector (which acts as a direction light vector) into model's space
                     float light_model[3];
                     TransposedMatrixMul(light_model, dist_vec,
-                                        mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1]);
+                                        rsp.modelview_matrix_stack[rsp.modelview_matrix_stack_size - 1]);
 
                     // Calculate intensity for each axis using standard formula for intensity
                     float light_intensity[3];
@@ -2051,21 +2320,21 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
                     // Specific coefficients for MM's microcode sourced from GLideN64
                     // https://github.com/gonetz/GLideN64/blob/3b43a13a80dfc2eb6357673440b335e54eaa3896/src/gSP.cpp#L636
                     float distf = floorf(dist);
-                    float attenuation = (distf * mRsp->current_lights[i].p.unk7 * 2.0f +
-                                         distf * distf * mRsp->current_lights[i].p.unkE / 8.0f) /
+                    float attenuation = (distf * rsp.current_lights[i].p.unk7 * 2.0f +
+                                         distf * distf * rsp.current_lights[i].p.unkE / 8.0f) /
                                             (float)0xFFFF +
                                         1.0f;
                     intensity = total_intensity / attenuation;
                 } else {
-                    intensity += vn->n[0] * mRsp->current_lights_coeffs[i][0];
-                    intensity += vn->n[1] * mRsp->current_lights_coeffs[i][1];
-                    intensity += vn->n[2] * mRsp->current_lights_coeffs[i][2];
+                    intensity += vn->n[0] * rsp.current_lights_coeffs[i][0];
+                    intensity += vn->n[1] * rsp.current_lights_coeffs[i][1];
+                    intensity += vn->n[2] * rsp.current_lights_coeffs[i][2];
                     intensity /= 127.0f;
                 }
                 if (intensity > 0.0f) {
-                    r += intensity * mRsp->current_lights[i].l.col[0];
-                    g += intensity * mRsp->current_lights[i].l.col[1];
-                    b += intensity * mRsp->current_lights[i].l.col[2];
+                    r += intensity * rsp.current_lights[i].l.col[0];
+                    g += intensity * rsp.current_lights[i].l.col[1];
+                    b += intensity * rsp.current_lights[i].l.col[2];
                 }
             }
 
@@ -2073,14 +2342,14 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
             d->color.g = g > 255 ? 255 : g;
             d->color.b = b > 255 ? 255 : b;
 
-            if (mRsp->geometry_mode & G_TEXTURE_GEN) {
+            if (rsp.geometry_mode & G_TEXTURE_GEN) {
                 float dotx = 0, doty = 0;
-                dotx += vn->n[0] * mRsp->current_lookat_coeffs[0][0];
-                dotx += vn->n[1] * mRsp->current_lookat_coeffs[0][1];
-                dotx += vn->n[2] * mRsp->current_lookat_coeffs[0][2];
-                doty += vn->n[0] * mRsp->current_lookat_coeffs[1][0];
-                doty += vn->n[1] * mRsp->current_lookat_coeffs[1][1];
-                doty += vn->n[2] * mRsp->current_lookat_coeffs[1][2];
+                dotx += vn->n[0] * rsp.current_lookat_coeffs[0][0];
+                dotx += vn->n[1] * rsp.current_lookat_coeffs[0][1];
+                dotx += vn->n[2] * rsp.current_lookat_coeffs[0][2];
+                doty += vn->n[0] * rsp.current_lookat_coeffs[1][0];
+                doty += vn->n[1] * rsp.current_lookat_coeffs[1][1];
+                doty += vn->n[2] * rsp.current_lookat_coeffs[1][2];
 
                 dotx /= 127.0f;
                 doty /= 127.0f;
@@ -2088,7 +2357,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
                 dotx = Ship::Math::clamp(dotx, -1.0f, 1.0f);
                 doty = Ship::Math::clamp(doty, -1.0f, 1.0f);
 
-                if (mRsp->geometry_mode & G_TEXTURE_GEN_LINEAR) {
+                if (rsp.geometry_mode & G_TEXTURE_GEN_LINEAR) {
                     // Not sure exactly what formula we should use to get accurate values
                     /*dotx = (2.906921f * dotx * dotx + 1.36114f) * dotx;
                     doty = (2.906921f * doty * doty + 1.36114f) * doty;
@@ -2101,8 +2370,8 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
                     doty = (doty + 1.0f) / 4.0f;
                 }
 
-                U = (int32_t)(dotx * mRsp->texture_scaling_factor.s);
-                V = (int32_t)(doty * mRsp->texture_scaling_factor.t);
+                U = (int32_t)(dotx * rsp.texture_scaling_factor.s);
+                V = (int32_t)(doty * rsp.texture_scaling_factor.t);
             }
         } else {
             d->color.r = v->cn[0];
@@ -2113,31 +2382,10 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
         d->u = U;
         d->v = V;
 
-        // trivial clip rejection
-        d->clip_rej = 0;
-        if (x < -w) {
-            d->clip_rej |= 1; // CLIP_LEFT
-        }
-        if (x > w) {
-            d->clip_rej |= 2; // CLIP_RIGHT
-        }
-        if (y < -w) {
-            d->clip_rej |= 4; // CLIP_BOTTOM
-        }
-        if (y > w) {
-            d->clip_rej |= 8; // CLIP_TOP
-        }
-        // if (z < -w) d->clip_rej |= 16; // CLIP_NEAR
-        if (z > w) {
-            d->clip_rej |= 32; // CLIP_FAR
-        }
-
-        d->x = x;
-        d->y = y;
-        d->z = z;
-        d->w = w;
-
-        if (mRsp->geometry_mode & G_FOG) {
+        if (rsp.geometry_mode & G_FOG) {
+            const auto& mtx = rsp.MP_matrix;
+            const float z = v->ob[0] * mtx[0][2] + v->ob[1] * mtx[1][2] + v->ob[2] * mtx[2][2] + mtx[3][2];
+            float w = v->ob[0] * mtx[0][3] + v->ob[1] * mtx[1][3] + v->ob[2] * mtx[2][3] + mtx[3][3];
             if (fabsf(w) < 0.001f) {
                 // To avoid division by zero
                 w = 0.001f;
@@ -2148,7 +2396,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
                 winv = std::numeric_limits<int16_t>::max();
             }
 
-            float fog_z = z * winv * mRsp->fog_mul + mRsp->fog_offset;
+            float fog_z = z * winv * rsp.fog_mul + rsp.fog_offset;
             fog_z = Ship::Math::clamp(fog_z, 0.0f, 255.0f);
             d->color.a = fog_z; // Use alpha variable to store fog factor
         } else {
@@ -2166,6 +2414,8 @@ void Interpreter::GfxSpModifyVertex(uint16_t vtx_idx, uint8_t where, uint32_t va
     LoadedVertex* v = &mRsp->loaded_vertices[vtx_idx];
     v->u = s;
     v->v = t;
+    v->emitted = 0;
+    v->shaded = NOT_SHADED; // Draw would bring back the coordinates this replaces
 }
 
 void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx, bool is_rect) {
@@ -2176,51 +2426,18 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
 
     // if (rand()%2) return;
 
-    if (v1->clip_rej & v2->clip_rej & v3->clip_rej) {
-        // The whole triangle lies outside the visible area
-        return;
-    }
-
-    const uint32_t cull_both = get_attr(CULL_BOTH);
-    if ((mRsp->geometry_mode & cull_both) != 0) {
-        const uint32_t cull_front = get_attr(CULL_FRONT);
-        const uint32_t cull_back = get_attr(CULL_BACK);
-        // The cross product of two screen-space sides, times all three w's. It needs no division and holds for a vertex
-        // behind the eye.
-        float cross = v1->x * (v3->y * v2->w - v2->y * v3->w) + v1->y * (v2->x * v3->w - v3->x * v2->w) +
-                      v1->w * (v3->x * v2->y - v2->x * v3->y);
-
-        // G_EX_INVERT_CULLING is a LUS extension, not tied to a specific ucode,
-        // so apply it regardless of the active microcode handler.
-        if ((mRsp->extra_geometry_mode & G_EX_INVERT_CULLING) != 0) {
-            cross = -cross;
-        }
-
-        auto cull_type = mRsp->geometry_mode & cull_both;
-
-        if (cull_type == cull_front) {
-            if (cross <= 0) {
-                return;
-            }
-        } else if (cull_type == cull_back) {
-            if (cross >= 0) {
-                return;
-            }
-        } else if (cull_type == cull_both) {
-            // Why is this even an option?
-            return;
-        }
-    }
-
     if (mDrawSetupDirty || is_rect != mDraw.is_rect) {
         UpdateDrawSetup(is_rect);
         mDrawSetupDirty = false;
     }
+    if (mDraw.hidden) {
+        return;
+    }
 
     EmitTriangle(v_arr);
 
-    if (++mBatches[mBatch].numTris == MAX_TRI_BUFFER) {
-        DrawBatch(mBatches[mBatch]);
+    if (!is_rect && IsFull(*mBatch)) {
+        mDrawSetupDirty = true;
     }
 }
 
@@ -2239,39 +2456,37 @@ bool Interpreter::CanLayerTexture(int slot, uint32_t tile) const {
 
 // Runs again only after a command IsDrawSetupNeutral doesn't list.
 void Interpreter::UpdateDrawSetup(bool is_rect) {
+    mDraw.is_rect = is_rect;
+    mEmitSerial++;
+
+    // A front face turns counterclockwise. The backends leave out what turns clockwise.
+    mDraw.keeps = (mRsp->geometry_mode & get_attr(CULL_FRONT)) == 0;
+    mDraw.turns = (mRsp->geometry_mode & get_attr(CULL_BACK)) == 0;
+    // Why is this even an option?
+    mDraw.hidden = !mDraw.keeps && !mDraw.turns;
+    if (mDraw.hidden) {
+        return;
+    }
+    // G_EX_INVERT_CULLING is a LUS extension, not tied to a specific ucode,
+    // so apply it regardless of the active microcode handler.
+    // A target drawn upside down turns every triangle around too.
+    if (((mRsp->extra_geometry_mode & G_EX_INVERT_CULLING) != 0) != mClip.invertY) {
+        std::swap(mDraw.keeps, mDraw.turns);
+    }
+
+    BatchState batch{};
     // depth_test is set when the fragment has a depth value to compare (either from vertex Z via
     // RSP G_ZBUFFER, or from the prim-depth register via G_ZS_PRIM) and Z_CMP is requested.
     bool zbuffer_enabled = (mRsp->geometry_mode & G_ZBUFFER) == G_ZBUFFER;
     bool prim_depth_enabled = (mRdp->other_mode_l & G_ZS_PRIM) != 0;
     bool depth_test = (zbuffer_enabled || prim_depth_enabled) && (mRdp->other_mode_l & Z_CMP) == Z_CMP;
     bool depth_mask = (mRdp->other_mode_l & Z_UPD) == Z_UPD;
-    uint8_t depth_test_and_mask = (depth_test ? 1 : 0) | (depth_mask ? 2 : 0);
-    if (depth_test_and_mask != mRenderingState.depth_test_and_mask) {
-        Flush();
-        mRapi->SetDepthTestAndMask(depth_test, depth_mask);
-        mRenderingState.depth_test_and_mask = depth_test_and_mask;
-    }
+    batch.depth_test_and_mask = (depth_test ? 1 : 0) | (depth_mask ? 2 : 0);
 
     bool zmode_decal = (mRdp->other_mode_l & ZMODE_DEC) == ZMODE_DEC;
-    if (zmode_decal != mRenderingState.decal_mode) {
-        Flush();
-        mRapi->SetZmodeDecal(zmode_decal);
-        mRenderingState.decal_mode = zmode_decal;
-    }
-
-    if (mRdp->viewport_or_scissor_changed) {
-        if (memcmp(&mRdp->viewport, &mRenderingState.viewport, sizeof(mRdp->viewport)) != 0) {
-            Flush();
-            mRapi->SetViewport(mRdp->viewport.x, mRdp->viewport.y, mRdp->viewport.width, mRdp->viewport.height);
-            mRenderingState.viewport = mRdp->viewport;
-        }
-        if (memcmp(&mRdp->scissor, &mRenderingState.scissor, sizeof(mRdp->scissor)) != 0) {
-            Flush();
-            mRapi->SetScissor(mRdp->scissor.x, mRdp->scissor.y, mRdp->scissor.width, mRdp->scissor.height);
-            mRenderingState.scissor = mRdp->scissor;
-        }
-        mRdp->viewport_or_scissor_changed = false;
-    }
+    batch.decal_mode = zmode_decal;
+    batch.viewport = mRdp->viewport;
+    batch.scissor = mRdp->scissor;
 
     uint64_t cc_id = mRdp->combine_mode;
     uint64_t cc_options = 0;
@@ -2492,22 +2707,18 @@ void Interpreter::UpdateDrawSetup(bool is_rect) {
             }
 
             const bool linear_filter = (mRdp->other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT;
-            TextureArraySampler sampler{};
-            if (CanLayerTexture(i, tile)) {
-                sampler = { true, linear_filter, cms, cmt };
-            }
+            const bool layerable = CanLayerTexture(i, tile);
+            batch.samplers[i] = { layerable, linear_filter, cms, cmt };
+            const TextureSampler sampler = layerable ? batch.samplers[i] : TextureSampler{};
 
             // A texture with and without its chain are separate cache entries, and so is one in an array
-            const TextureCacheNode* bound = mRenderingState.mTextures[i];
+            const TextureCacheNode* bound = mTextures[i];
             if (bound != nullptr && !(i == 0 && mTextureFbSelected) &&
                 ((i == 0 && bound->first.mip_levels != mipExtraLevels) ||
-                 (!(i == 0 && mTextureFbBound) && bound->first.sampler != sampler))) {
+                 (!(i == 0 && mTextureFb >= 0) && bound->first.sampler != sampler))) {
                 mRdp->textures_changed[i] = true;
             }
             if (mRdp->textures_changed[i]) {
-                if (mRdp->loaded_texture[i].masked || mRdp->loaded_texture[i].blended) {
-                    Flush();
-                }
                 mCurrentMipExtraLevels = i == 0 ? mipExtraLevels : 0;
                 mImportSampler = sampler;
                 ImportTexture(i, tile, false);
@@ -2525,31 +2736,9 @@ void Interpreter::UpdateDrawSetup(bool is_rect) {
                 mRdp->textures_changed[i] = false;
             }
 
-            if (mRenderingState.mTextures[i] == nullptr) {
-                continue;
-            }
-            if (sampler.layered) {
+            if (sampler.layered && mTextures[i] != nullptr) {
                 layered |= 1 << i;
-                layer[i] = mRapi->GetTextureLayer(mRenderingState.mTextures[i]->second.texture_id);
-                continue;
-            }
-
-            if (linear_filter != mRenderingState.mTextures[i]->second.linear_filter ||
-                cms != mRenderingState.mTextures[i]->second.cms || cmt != mRenderingState.mTextures[i]->second.cmt) {
-                Flush();
-
-                // Set the same sampler params on the blended texture. Needed for opengl.
-                if (mRdp->loaded_texture[i].blended) {
-                    mRapi->SetSamplerParameters(SHADER_FIRST_REPLACEMENT_TEXTURE + i, linear_filter, cms, cmt);
-                }
-
-                if (!(i == 0 && mTextureFbBound)) {
-                    mRapi->SelectTexture(i, mRenderingState.mTextures[i]->second.texture_id);
-                }
-                mRapi->SetSamplerParameters(i, linear_filter, cms, cmt);
-                mRenderingState.mTextures[i]->second.linear_filter = linear_filter;
-                mRenderingState.mTextures[i]->second.cms = cms;
-                mRenderingState.mTextures[i]->second.cmt = cmt;
+                layer[i] = mRapi->GetTextureLayer(mTextures[i]->second.texture_id);
             }
         }
     }
@@ -2561,24 +2750,39 @@ void Interpreter::UpdateDrawSetup(bool is_rect) {
             LookupOrCreateShaderProgram(comb->shader_id0, comb->shader_id1 | tm * SHADER_OPT(TEXEL0_CLAMP_S) |
                                                               layered * SHADER_OPT(TEXEL0_LAYERED));
     }
-    if (alpha_threshold && alpha_threshold_value != mAlphaThreshold) {
-        Flush();
-        mAlphaThreshold = alpha_threshold_value;
-        mRapi->SetCurrentAlphaThreshold(mAlphaThreshold);
-    }
+    batch.prg = prg;
+    batch.alpha_blend = use_alpha;
+    batch.alphaThreshold = alpha_threshold ? alpha_threshold_value : -1.0f;
+    batch.primDepth = use_prim_depth ? (float)mRdp->prim_depth / N64_PRIM_DEPTH_MAX : -1.0f;
 
-    BatchState batch = { prg, { NO_TEXTURE, NO_TEXTURE }, { NO_TEXTURE, NO_TEXTURE }, use_alpha, {}, 0.0f };
+    uint32_t textures[SHADER_MAX_TEXTURES];
+    std::fill(std::begin(textures), std::end(textures), NO_TEXTURE);
+    std::fill(std::begin(batch.bindings), std::end(batch.bindings), NO_TEXTURE);
     bool anyOrder = true;
     for (int i = 0; i < 2; i++) {
         if (!comb->usedTextures[i]) {
             continue;
         }
-        if (mRenderingState.mTextures[i] == nullptr || (i == 0 && mTextureFbBound)) {
-            anyOrder = false; // samples what the slot holds by then
+        const auto use = [&](int slot) {
+            if (const TextureCacheNode* node = mTextures[slot]; node != nullptr) {
+                textures[slot] = batch.bindings[slot] = node->second.texture_id;
+            }
+        };
+        if (i == 0 && mTextureFb >= 0) {
+            batch.bindings[0] = FRAMEBUFFER_BINDING | mTextureFb;
         } else {
-            const uint32_t id = mRenderingState.mTextures[i]->second.texture_id;
-            batch.textures[i] = id;
-            batch.bindings[i] = layered & (1 << i) ? LAYERED_BINDING | mRapi->GetTextureArray(id) : id;
+            use(i);
+            if (layered & (1 << i)) {
+                batch.bindings[i] = LAYERED_BINDING | mRapi->GetTextureArray(textures[i]);
+            }
+        }
+        anyOrder = anyOrder && batch.bindings[i] != NO_TEXTURE; // or it samples what the slot holds by then
+        if (mRdp->loaded_texture[i].masked) {
+            use(SHADER_FIRST_MASK_TEXTURE + i);
+        }
+        if (mRdp->loaded_texture[i].blended) {
+            use(SHADER_FIRST_REPLACEMENT_TEXTURE + i);
+            batch.samplers[SHADER_FIRST_REPLACEMENT_TEXTURE + i] = batch.samplers[i];
         }
     }
     if (mipExtraLevels > 0) {
@@ -2591,10 +2795,7 @@ void Interpreter::UpdateDrawSetup(bool is_rect) {
     }
     // Solid or absent pixels that are tested and written come out the same in any order, but for two at one depth
     anyOrder = anyOrder && (!use_alpha || texture_edge) && depth_test && depth_mask && !zmode_decal &&
-               !use_prim_depth && !use_noise && !invisible && !is_rect && mShaderStack.empty() &&
-               !mRdp->loaded_texture[0].masked && !mRdp->loaded_texture[1].masked && !mRdp->loaded_texture[0].blended &&
-               !mRdp->loaded_texture[1].blended;
-    SelectBatch(batch, anyOrder);
+               !use_prim_depth && !use_noise && !invisible && !is_rect && mShaderStack.empty();
 
     uint8_t numInputs;
     bool usedTextures[2];
@@ -2602,15 +2803,21 @@ void Interpreter::UpdateDrawSetup(bool is_rect) {
     mRapi->ShaderGetInfo(prg, &numInputs, usedTextures);
 
     DrawSetup& d = mDraw;
-    d.is_rect = is_rect;
-    d.clip = mRapi->GetClipParameters();
     d.numUvs = d.numShades = 0;
-    d.wraps = false;
-    uint8_t at = 4;
+    d.wraps = d.lod = false;
+    uint8_t at = 0;
     // A color is the four bytes of one float. Its rgb and alpha can come from different places.
     const auto constantRgb = [&](const RGBA& c) { memcpy(&d.vertex[at], &c, 3); };
     const auto constantAlpha = [&](uint8_t a) { reinterpret_cast<uint8_t*>(&d.vertex[at])[3] = a; };
-    const auto shade = [&](ShadeSource source, bool alpha) { d.shades[d.numShades++] = { at, source, alpha }; };
+    const auto shade = [&](ShadeSource source, bool alpha) {
+        const uint32_t mask = alpha ? ALPHA_BYTE : ~ALPHA_BYTE;
+        if (d.numShades > 0 && d.shades[d.numShades - 1].at == at && d.shades[d.numShades - 1].source == source) {
+            d.shades[d.numShades - 1].mask |= mask;
+        } else {
+            d.shades[d.numShades++] = { at, source, mask };
+        }
+        d.lod |= source == ShadeSource::Lod;
+    };
     // A slot nothing was loaded to has no size. Its coordinates have to stay finite.
     const auto axis = [&](int shift, uint16_t origin, uint32_t fbTile, uint8_t fbTileWrap, uint32_t size) {
         VertexAxis a{};
@@ -2737,57 +2944,148 @@ void Interpreter::UpdateDrawSetup(bool is_rect) {
         at++;
     }
     d.numFloats = at;
+    SelectBatch(batch, textures, anyOrder);
+}
+
+static void WriteUvs(const DrawSetup& d, float u, float v, float* out) {
+    for (int t = 0; t < d.numUvs; t++) {
+        const VertexUv& uv = d.uvs[t];
+        out[uv.at] = u * uv.u.scale + uv.u.offset;
+        out[uv.at + 1] = v * uv.v.scale + uv.v.offset;
+    }
+}
+
+// A color's rgb and alpha can have different sources, so each leaves the other's bytes alone.
+static void WriteShade(const VertexShade& shade, uint32_t color, float* out) {
+    uint32_t was;
+    memcpy(&was, out + shade.at, sizeof(was));
+    color = (was & ~shade.mask) | (color & shade.mask);
+    memcpy(out + shade.at, &color, sizeof(color));
+}
+
+// The floats that differ between a setup's vertices
+static void WriteShading(const DrawSetup& d, const LoadedVertex& v, float* out) {
+    WriteUvs(d, v.u, v.v, out);
+    uint32_t color;
+    memcpy(&color, &v.color, sizeof(color));
+    for (int k = 0; k < d.numShades; k++) {
+        WriteShade(d.shades[k], color, out);
+    }
+}
+
+// A framebuffer tile is sampled in place, so the wrap its mask gives it in TMEM is done per triangle: the triangle
+// moves by whole periods into the tile. One that crosses a period still samples past the tile.
+static void GetWraps(const DrawSetup& d, float lowestU, float lowestV, float wraps[2][2]) {
+    const auto wrap = [](const VertexAxis& a, float lowest) {
+        return a.period == 0.0f ? 0.0f : floorf((lowest * a.texels - a.origin) / a.period) * a.period * a.perTexel;
+    };
+    for (int t = 0; t < d.numUvs; t++) {
+        wraps[t][0] = wrap(d.uvs[t].u, lowestU);
+        wraps[t][1] = wrap(d.uvs[t].v, lowestV);
+    }
+}
+
+static void SubtractWraps(const DrawSetup& d, const float wraps[2][2], float* out) {
+    for (int t = 0; t < d.numUvs; t++) {
+        out[d.uvs[t].at] -= wraps[t][0];
+        out[d.uvs[t].at + 1] -= wraps[t][1];
+    }
+}
+
+uint32_t Interpreter::KeepSetup() {
+    if (mSetupSerial != mEmitSerial) {
+        mSetupSerial = mEmitSerial;
+        mPass->setups.push_back(mDraw);
+    }
+    return mPass->setups.size() - 1;
+}
+
+inline uint16_t Interpreter::EmitVertex(TriangleBatch& batch, const LoadedVertex& v) {
+    const DrawSetup& d = mDraw;
+    const uint16_t index = batch.numVertices++;
+    float* out = batch.floats.data() + index * d.numFloats;
+    // In fours, which can run past this vertex into the next one or the spare floats
+    for (int k = 0; k < d.numFloats; k += 4) {
+        memcpy(out + k, d.vertex + k, 4 * sizeof(float));
+    }
+    WriteShading(d, v, out);
+    batch.sources[index] = v.source;
+    if (v.source.transform == NO_TRANSFORM) {
+        batch.sources[index].position[0] = batch.corners.size();
+        batch.corners.push_back({ v.corner[0], v.corner[1], v.corner[2], v.corner[3] });
+    }
+    if (v.changes) {
+        if (v.moving != nullptr) {
+            mPass->movingEmits.push_back({ v.moving, &batch, index });
+        }
+        if (v.shaded != NOT_SHADED) {
+            mPass->shadedEmits.push_back({ v.shaded, KeepSetup(), &batch, index });
+        }
+    }
+    return index;
 }
 
 void Interpreter::EmitTriangle(LoadedVertex* const v_arr[3]) {
     const DrawSetup& d = mDraw;
-    // A framebuffer tile is sampled in place, so the wrap its mask gives it in TMEM is done per triangle: the triangle
-    // moves by whole periods into the tile. One that crosses a period still samples past the tile.
-    float wrapU[2] = {}, wrapV[2] = {};
-    const auto wrap = [](const VertexAxis& a, float lowest) {
-        return a.period == 0.0f ? 0.0f : floorf((lowest * a.texels - a.origin) / a.period) * a.period * a.perTexel;
-    };
-    if (d.wraps) {
-        for (int t = 0; t < d.numUvs; t++) {
-            wrapU[t] = wrap(d.uvs[t].u, std::min({ v_arr[0]->u, v_arr[1]->u, v_arr[2]->u }));
-            wrapV[t] = wrap(d.uvs[t].v, std::min({ v_arr[0]->v, v_arr[1]->v, v_arr[2]->v }));
+    TriangleBatch& batch = *mBatch;
+    if (batch.numVertices + 3 > batch.vertexRoom || batch.numIndices + 6 > batch.indexRoom) {
+        MakeRoom(batch);
+    }
+    if (d.wraps || d.lod) {
+        EmitAlteredTriangle(batch, v_arr);
+    } else {
+        for (int i = 0; i < 3; i++) {
+            LoadedVertex& v = *v_arr[i];
+            if (v.emitted != mEmitSerial) {
+                v.emitted = mEmitSerial;
+                v.index = EmitVertex(batch, v);
+            }
         }
     }
+    const uint16_t a = v_arr[0]->index, b = v_arr[1]->index, c = v_arr[2]->index;
+    uint16_t* to = &batch.indices[batch.numIndices];
+    if (d.keeps) {
+        to[0] = a;
+        to[1] = b;
+        to[2] = c;
+        to += 3;
+        batch.numIndices += 3;
+    }
+    if (d.turns) {
+        to[0] = a;
+        to[1] = c;
+        to[2] = b;
+        batch.numIndices += 3;
+    }
+}
 
-    TriangleBatch& batch = mBatches[mBatch];
-    float* out = batch.vertices.get() + batch.numFloats;
-    for (int i = 0; i < 3; i++, out += d.numFloats) {
-        const LoadedVertex& v = *v_arr[i];
-        // In fours, which can run past this vertex into the next one or the buffer's spare end
-        for (int k = 4; k < d.numFloats; k += 4) {
-            memcpy(out + k, d.vertex + k, 4 * sizeof(float));
+// Only a rectangle's two triangles share vertices here, since theirs come out the same.
+void Interpreter::EmitAlteredTriangle(TriangleBatch& batch, LoadedVertex* const v_arr[3]) {
+    const DrawSetup& d = mDraw;
+    float wraps[2][2];
+    GetWraps(d, std::min({ v_arr[0]->u, v_arr[1]->u, v_arr[2]->u }),
+             std::min({ v_arr[0]->v, v_arr[1]->v, v_arr[2]->v }), wraps);
+    // "Hack" that works for Bowser - Peach painting
+    float clip[4];
+    GetClipPosition(*v_arr[0], clip);
+    const uint32_t lodShade = std::clamp((clip[3] - 3000.0f) / 3000.0f, 0.0f, 1.0f) * 255.0f;
+
+    for (int i = 0; i < 3; i++) {
+        if (d.is_rect && v_arr[i]->emitted == mEmitSerial) {
+            continue;
         }
-        out[0] = v.x;
-        out[1] = d.clip.invertY ? -v.y : v.y;
-        out[2] = d.clip.z_is_from_0_to_1 ? (v.z + v.w) / 2.0f : v.z;
-        out[3] = v.w;
-        for (int t = 0; t < d.numUvs; t++) {
-            const VertexUv& uv = d.uvs[t];
-            out[uv.at] = v.u * uv.u.scale + uv.u.offset - wrapU[t];
-            out[uv.at + 1] = v.v * uv.v.scale + uv.v.offset - wrapV[t];
-        }
+        v_arr[i]->emitted = mEmitSerial;
+        LoadedVertex v = *v_arr[i];
+        v.shaded = NOT_SHADED; // Draw would undo the wrap and the LOD
+        v_arr[i]->index = EmitVertex(batch, v);
+        float* out = &batch.floats[v_arr[i]->index * d.numFloats];
+        SubtractWraps(d, wraps, out);
         for (int k = 0; k < d.numShades; k++) {
-            const VertexShade& shade = d.shades[k];
-            RGBA color = v.color;
-            if (shade.source == ShadeSource::Lod) {
-                // "Hack" that works for Bowser - Peach painting
-                const float distance_frac = std::clamp((v_arr[0]->w - 3000.0f) / 3000.0f, 0.0f, 1.0f);
-                color.r = color.g = color.b = color.a = distance_frac * 255.0f;
-            }
-            uint8_t* to = reinterpret_cast<uint8_t*>(out + shade.at);
-            if (shade.alpha) {
-                to[3] = color.a;
-            } else {
-                memcpy(to, &color, 3);
+            if (d.shades[k].source == ShadeSource::Lod) {
+                WriteShade(d.shades[k], lodShade * 0x01010101, out);
             }
         }
     }
-    batch.numFloats += 3 * d.numFloats;
 }
 
 void Interpreter::GfxSpGeometryMode(uint32_t clear, uint32_t set) {
@@ -2803,8 +3101,7 @@ void Interpreter::GfxSpExtraGeometryMode(uint32_t clear, uint32_t set) {
 void Interpreter::AdjustVIewportOrScissor(XYWidthHeight* area) {
     if (!mFbActive) {
         // Adjust the y origin based on the y-inversion for the active framebuffer
-        GfxClipParameters clipParameters = mRapi->GetClipParameters();
-        if (clipParameters.invertY) {
+        if (mClip.invertY) {
             area->y -= area->height;
         } else {
             area->y = mNativeDimensions.height - area->y;
@@ -2862,7 +3159,6 @@ void Interpreter::CalcAndSetViewport(const F3DVp_t* viewport) {
 
     AdjustVIewportOrScissor(&mRdp->viewport);
 
-    mRdp->viewport_or_scissor_changed = true;
 }
 
 void Interpreter::GfxSpMovememF3dex2(uint8_t index, uint8_t offset, const void* data) {
@@ -2984,7 +3280,6 @@ void Interpreter::GfxDpSetScissor(uint32_t mode, uint32_t ulx, uint32_t uly, uin
 
     AdjustVIewportOrScissor(&mRdp->scissor);
 
-    mRdp->viewport_or_scissor_changed = true;
 }
 
 void Interpreter::GfxDpSetTextureImage(uint32_t format, uint32_t size, uint32_t width, const char* texPath,
@@ -3380,6 +3675,19 @@ void Interpreter::GfxDpSetFillColor(uint32_t packed_color) {
     mRdp->fill_color.a = a * 255;
 }
 
+// In clip space: upper left, lower left, lower right, upper right
+void Interpreter::PlaceRectangle(const DrawnRectangle& rect, float corners[4][2]) {
+    // U10.2 coordinates
+    const auto x = [&](int32_t at) {
+        const float clip = at / (4.0f * rect.halfWidth) - 1.0f;
+        return rect.fitted ? clip * rect.gameAspectRatio / rect.aspectRatio : clip;
+    };
+    const auto y = [&](int32_t at) { return -(at / (4.0f * rect.halfHeight)) + 1.0f; };
+    const float left = x(rect.ulx), top = y(rect.uly), right = x(rect.lrx), bottom = y(rect.lry);
+    const float placed[4][2] = { { left, top }, { left, bottom }, { right, bottom }, { right, top } };
+    memcpy(corners, placed, sizeof(placed));
+}
+
 void Interpreter::GfxDrawRectangle(int32_t ulx, int32_t uly, int32_t lrx, int32_t lry) {
     uint32_t saved_other_mode_h = mRdp->other_mode_h;
     uint32_t cycle_type = (mRdp->other_mode_h & (3U << G_MDSFT_CYCLETYPE));
@@ -3388,44 +3696,28 @@ void Interpreter::GfxDrawRectangle(int32_t ulx, int32_t uly, int32_t lrx, int32_
         mRdp->other_mode_h = (mRdp->other_mode_h & ~(3U << G_MDSFT_TEXTFILT)) | G_TF_POINT;
     }
 
-    // U10.2 coordinates
-    float ulxf = ulx;
-    float ulyf = uly;
-    float lrxf = lrx;
-    float lryf = lry;
-
-    ulxf = ulxf / (4.0f * HALF_SCREEN_WIDTH(mActiveFrameBuffer)) - 1.0f;
-    ulyf = -(ulyf / (4.0f * HALF_SCREEN_HEIGHT(mActiveFrameBuffer))) + 1.0f;
-    lrxf = lrxf / (4.0f * HALF_SCREEN_WIDTH(mActiveFrameBuffer)) - 1.0f;
-    lryf = -(lryf / (4.0f * HALF_SCREEN_HEIGHT(mActiveFrameBuffer))) + 1.0f;
-
-    ulxf = AdjXForAspectRatio(ulxf);
-    lrxf = AdjXForAspectRatio(lrxf);
-
-    struct LoadedVertex* ul = &mRsp->loaded_vertices[MAX_VERTICES + 0];
-    struct LoadedVertex* ll = &mRsp->loaded_vertices[MAX_VERTICES + 1];
-    struct LoadedVertex* lr = &mRsp->loaded_vertices[MAX_VERTICES + 2];
-    struct LoadedVertex* ur = &mRsp->loaded_vertices[MAX_VERTICES + 3];
-
-    ul->x = ulxf;
-    ul->y = ulyf;
-    ul->z = -1.0f;
-    ul->w = 1.0f;
-
-    ll->x = ulxf;
-    ll->y = lryf;
-    ll->z = -1.0f;
-    ll->w = 1.0f;
-
-    lr->x = lrxf;
-    lr->y = lryf;
-    lr->z = -1.0f;
-    lr->w = 1.0f;
-
-    ur->x = lrxf;
-    ur->y = ulyf;
-    ur->z = -1.0f;
-    ur->w = 1.0f;
+    DrawnRectangle rect{};
+    rect.ulx = ulx;
+    rect.uly = uly;
+    rect.lrx = lrx;
+    rect.lry = lry;
+    rect.halfWidth = HALF_SCREEN_WIDTH(mActiveFrameBuffer);
+    rect.halfHeight = HALF_SCREEN_HEIGHT(mActiveFrameBuffer);
+    rect.fitted = FitsAspectRatio();
+    rect.gameAspectRatio = mGameAspectRatio;
+    rect.aspectRatio = (float)mCurDimensions.width / (float)mCurDimensions.height;
+    float corners[4][2];
+    PlaceRectangle(rect, corners);
+    LoadedVertex* v = &mRsp->loaded_vertices[MAX_VERTICES];
+    for (int i = 0; i < 4; i++) {
+        v[i].source = { {}, NO_TRANSFORM };
+        v[i].emitted = 0;
+        v[i].changes = false;
+        v[i].corner[0] = corners[i][0];
+        v[i].corner[1] = corners[i][1];
+        v[i].corner[2] = -1.0f;
+        v[i].corner[3] = 1.0f;
+    }
 
     // The coordinates for texture rectangle shall bypass the viewport setting
     struct XYWidthHeight default_viewport;
@@ -3442,21 +3734,42 @@ void Interpreter::GfxDrawRectangle(int32_t ulx, int32_t uly, int32_t lrx, int32_
     AdjustVIewportOrScissor(&default_viewport);
 
     mRdp->viewport = default_viewport;
-    mRdp->viewport_or_scissor_changed = true;
     mRsp->geometry_mode = 0;
     mDrawSetupDirty = true;
 
     GfxSpTri1(MAX_VERTICES + 0, MAX_VERTICES + 1, MAX_VERTICES + 3, true);
     GfxSpTri1(MAX_VERTICES + 1, MAX_VERTICES + 2, MAX_VERTICES + 3, true);
 
+    rect.batch = mBatch;
+    rect.setup = KeepSetup();
+    for (int i = 0; i < 4; i++) {
+        rect.corners[i] = v[i].index;
+    }
+    mPass->rectangles.push_back(rect);
+
     mRsp->geometry_mode = geometry_mode_saved;
     mRdp->viewport = viewport_saved;
-    mRdp->viewport_or_scissor_changed = true;
     mDrawSetupDirty = true;
 
     if (cycle_type == G_CYC_COPY) {
         mRdp->other_mode_h = saved_other_mode_h;
     }
+}
+
+// For the corners in PlaceRectangle's order
+static void GetTextureRectangleUvs(const DrawnRectangle& rect, float uvs[4][2]) {
+    // uls and ult are S10.5
+    // dsdx and dtdy are S5.10
+    // lrx, lry, ulx, uly are U10.2
+    // lrs, lrt are S10.5
+    const int16_t width = !rect.flip ? rect.lrx - rect.ulx : rect.lry - rect.uly;
+    const int16_t height = !rect.flip ? rect.lry - rect.uly : rect.lrx - rect.ulx;
+    const float uls = rect.uls, ult = rect.ult;
+    const float lrs = ((rect.uls << 7) + rect.dsdx * width) >> 7;
+    const float lrt = ((rect.ult << 7) + rect.dtdy * height) >> 7;
+    const float straight[4][2] = { { uls, ult }, { uls, lrt }, { lrs, lrt }, { lrs, ult } };
+    const float flipped[4][2] = { { uls, ult }, { lrs, ult }, { lrs, lrt }, { uls, lrt } };
+    memcpy(uvs, rect.flip ? flipped : straight, sizeof(straight));
 }
 
 void Interpreter::GfxDpTextureRectangle(int32_t ulx, int32_t uly, int32_t lrx, int32_t lry, uint8_t tile, int16_t uls,
@@ -3495,37 +3808,25 @@ void Interpreter::GfxDpTextureRectangle(int32_t ulx, int32_t uly, int32_t lrx, i
         }
     }
 
-    // uls and ult are S10.5
-    // dsdx and dtdy are S5.10
-    // lrx, lry, ulx, uly are U10.2
-    // lrs, lrt are S10.5
     if (flip) {
         dsdx = -dsdx;
         dtdy = -dtdy;
     }
-    int16_t width = !flip ? lrx - ulx : lry - uly;
-    int16_t height = !flip ? lry - uly : lrx - ulx;
-    float lrs = ((uls << 7) + dsdx * width) >> 7;
-    float lrt = ((ult << 7) + dtdy * height) >> 7;
-
-    LoadedVertex* ul = &mRsp->loaded_vertices[MAX_VERTICES + 0];
-    LoadedVertex* ll = &mRsp->loaded_vertices[MAX_VERTICES + 1];
-    LoadedVertex* lr = &mRsp->loaded_vertices[MAX_VERTICES + 2];
-    LoadedVertex* ur = &mRsp->loaded_vertices[MAX_VERTICES + 3];
-    ul->u = uls;
-    ul->v = ult;
-    lr->u = lrs;
-    lr->v = lrt;
-    if (!flip) {
-        ll->u = uls;
-        ll->v = lrt;
-        ur->u = lrs;
-        ur->v = ult;
-    } else {
-        ll->u = lrs;
-        ll->v = ult;
-        ur->u = uls;
-        ur->v = lrt;
+    DrawnRectangle rect{};
+    rect.uls = uls;
+    rect.ult = ult;
+    rect.dsdx = dsdx;
+    rect.dtdy = dtdy;
+    rect.flip = flip;
+    rect.ulx = ulx;
+    rect.uly = uly;
+    rect.lrx = lrx;
+    rect.lry = lry;
+    float uvs[4][2];
+    GetTextureRectangleUvs(rect, uvs);
+    for (int i = 0; i < 4; i++) {
+        mRsp->loaded_vertices[MAX_VERTICES + i].u = uvs[i][0];
+        mRsp->loaded_vertices[MAX_VERTICES + i].v = uvs[i][1];
     }
 
     uint8_t saved_tile = mRdp->first_tile_index;
@@ -3536,6 +3837,12 @@ void Interpreter::GfxDpTextureRectangle(int32_t ulx, int32_t uly, int32_t lrx, i
     mRdp->first_tile_index = tile;
 
     GfxDrawRectangle(ulx, uly, lrx, lry);
+    DrawnRectangle& drawn = mPass->rectangles.back();
+    drawn.uls = uls;
+    drawn.ult = ult;
+    drawn.dsdx = dsdx;
+    drawn.dtdy = dtdy;
+    drawn.flip = flip;
     if (saved_tile != tile) {
         mRdp->textures_changed[0] = true;
         mRdp->textures_changed[1] = true;
@@ -3603,14 +3910,12 @@ void Interpreter::GfxDpFillRectangle(int32_t ulx, int32_t uly, int32_t lrx, int3
         bool isFullScreen = (ulx <= 0 && uly <= 0 && lrx >= (int32_t)(mNativeDimensions.width - 1) * 4 &&
                              lry >= (int32_t)(mNativeDimensions.height - 1) * 4);
         if (isFullScreen) {
-            Flush();
-            mRapi->ClearFramebuffer(false, true);
+            ChangeFramebuffer([this] { mRapi->ClearFramebuffer(false, true); });
             return;
         }
 
         // Partial depth clear (e.g. HUD model regions): clear the actual depth buffer
         // via a scissored depth clear instead of drawing a colored rect to the color buffer.
-        Flush();
 
         // Convert U10.2 coords to pixel coords and add +1 pixel for fill mode
         int32_t expanded_lrx = lrx + (1 << 2);
@@ -3630,7 +3935,7 @@ void Interpreter::GfxDpFillRectangle(int32_t ulx, int32_t uly, int32_t lrx, int3
         area.height = (uint32_t)h;
         AdjustVIewportOrScissor(&area);
 
-        mRapi->ClearDepthRegion(area.x, area.y, area.width, area.height);
+        ChangeFramebuffer([this, area] { mRapi->ClearDepthRegion(area.x, area.y, area.width, area.height); });
         return;
     }
     uint32_t mode = (mRdp->other_mode_h & (3U << G_MDSFT_CYCLETYPE));
@@ -3922,7 +4227,7 @@ bool gfx_invalidate_tex_cache_handler_f3dex2(F3DGfx** cmd) {
     const uintptr_t texAddr = (*cmd)->words.w1;
 
     if (texAddr == 0) {
-        gfx->TextureCacheClear();
+        gfx->ClearTextures();
     } else {
         gfx->TextureCacheDelete((const uint8_t*)texAddr);
     }
@@ -4382,8 +4687,9 @@ bool gfx_branch_z_otr_handler_f3dex2(F3DGfx** cmd0) {
 
     (*cmd0)++;
 
-    if (gfx->mRsp->loaded_vertices[vbidx].z <= zval ||
-        (gfx->mRsp->extra_geometry_mode & G_EX_ALWAYS_EXECUTE_BRANCH) != 0) {
+    float clip[4];
+    gfx->GetClipPosition(gfx->mRsp->loaded_vertices[vbidx], clip);
+    if (clip[2] <= zval || (gfx->mRsp->extra_geometry_mode & G_EX_ALWAYS_EXECUTE_BRANCH) != 0) {
         uint64_t hash = ((uint64_t)(*cmd0)->words.w0 << 32) + (*cmd0)->words.w1;
 
         F3DGfx* gfx = (F3DGfx*)Ship::Context::GetRawInstance()->GetResourceManager()->GetResourceRawPointer(hash);
@@ -4729,15 +5035,11 @@ static void RederiveViewportAndScissor(Interpreter* gfx) {
         gfx->mRdp->scissor = gfx->mRdp->scissor_game;
         gfx->AdjustVIewportOrScissor(&gfx->mRdp->scissor);
     }
-    gfx->mRdp->viewport_or_scissor_changed = true;
-    gfx->mRenderingState.viewport = {};
-    gfx->mRenderingState.scissor = {};
 }
 
 bool gfx_set_fb_handler_custom(F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
     Interpreter* gfx = mInstance;
-    gfx->Flush();
     gfx->EndGameDepthFrameBuffer();
 
     if (cmd->words.w1) {
@@ -4756,14 +5058,12 @@ bool gfx_set_fb_handler_custom(F3DGfx** cmd0) {
 
 bool gfx_reset_fb_handler_custom(F3DGfx** cmd0) {
     Interpreter* gfx = mInstance;
-    gfx->Flush();
     gfx->EndGameDepthFrameBuffer();
     gfx->mFbActive = false;
     gfx->mActiveFrameBuffer = gfx->mFrameBuffers.end();
-    gfx->mRapi->StartDrawToFramebuffer(gfx->mRendersToFb ? gfx->mGameFb : 0,
-                                       (float)gfx->mCurDimensions.height / gfx->mNativeDimensions.height);
-    // Force viewport and scissor to reapply against the main framebuffer, in case a previous smaller
-    // framebuffer truncated the values
+    const int fb = gfx->mRendersToFb ? gfx->mGameFb : 0;
+    const float noiseScale = (float)gfx->mCurDimensions.height / gfx->mNativeDimensions.height;
+    gfx->SetTarget(fb, noiseScale);
     RederiveViewportAndScissor(gfx);
     return false;
 }
@@ -4773,7 +5073,6 @@ bool gfx_copy_fb_handler_custom(F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
     bool* hasCopiedPtr = (bool*)cmd->words.w1;
 
-    gfx->Flush();
     gfx->CopyFrameBuffer(C0(11, 11), C0(0, 11), (bool)C0(22, 1), hasCopiedPtr);
     return false;
 }
@@ -4795,17 +5094,17 @@ bool gfx_read_fb_handler_custom(F3DGfx** cmd0) {
     width = C1(0, 16);
     height = C1(16, 16);
 
-    gfx->Flush();
-    gfx->mRapi->ReadFramebufferToCPU(fbId, width, height, rgba16Buffer);
-
+    gfx->ChangeFramebuffer([gfx, fbId, width, height, rgba16Buffer, bswap] {
+        gfx->mRapi->ReadFramebufferToCPU(fbId, width, height, rgba16Buffer);
 #ifndef IS_BIGENDIAN
-    // byteswap the output to BE
-    if (bswap) {
-        for (size_t i = 0; i < (size_t)width * height; i++) {
-            rgba16Buffer[i] = BE16SWAP(rgba16Buffer[i]);
+        // byteswap the output to BE
+        if (bswap) {
+            for (size_t i = 0; i < (size_t)width * height; i++) {
+                rgba16Buffer[i] = BE16SWAP(rgba16Buffer[i]);
+            }
         }
-    }
 #endif
+    });
 
     return false;
 }
@@ -4845,9 +5144,7 @@ bool gfx_set_timg_fb_handler_custom(F3DGfx** cmd0) {
     Interpreter* gfx = mInstance;
     F3DGfx* cmd = *cmd0;
 
-    gfx->Flush();
-    gfx->mRapi->SelectTextureFb((uint32_t)cmd->words.w1);
-    gfx->mTextureFbBound = true;
+    gfx->mTextureFb = cmd->words.w1;
     gfx->mTextureFbSelected = true;
     gfx->mRdp->textures_changed[0] = false;
     gfx->mRdp->textures_changed[1] = false;
@@ -5073,18 +5370,28 @@ bool gfx_set_combine_handler_rdp(F3DGfx** cmd0) {
     return false;
 }
 
+static MovedRectangle ReadTextureRectangle(const F3DGfx* cmd) {
+    if ((int8_t)(cmd->words.w0 >> 24) != OTR_G_TEXRECT_WIDE) {
+        return { cmd, (int32_t)C1(12, 12), (int32_t)C1(0, 12), (int32_t)C0(12, 12), (int32_t)C0(0, 12) };
+    }
+    const F3DGfx* first = cmd;
+    const int32_t lrx = static_cast<int32_t>((C0(0, 24) << 8)) >> 8;
+    const int32_t lry = static_cast<int32_t>((C1(0, 24) << 8)) >> 8;
+    ++cmd;
+    const int32_t ulx = static_cast<int32_t>((C0(0, 24) << 8)) >> 8;
+    const int32_t uly = static_cast<int32_t>((C1(0, 24) << 8)) >> 8;
+    return { first, ulx, uly, lrx, lry };
+}
+
 bool gfx_tex_rect_and_flip_handler_rdp(F3DGfx** cmd0) {
     Interpreter* gfx = mInstance;
     F3DGfx* cmd = *cmd0;
     int8_t opcode = (int8_t)(cmd->words.w0 >> 24);
-    int32_t lrx, lry, tile, ulx, uly;
+    const MovedRectangle rect = ReadTextureRectangle(cmd);
+    int32_t tile;
     uint32_t uls, ult, dsdx, dtdy;
 
-    lrx = C0(12, 12);
-    lry = C0(0, 12);
     tile = C1(24, 3);
-    ulx = C1(12, 12);
-    uly = C1(0, 12);
     // TODO make sure I don't need to increment cmd0
     ++(*cmd0);
     cmd = *cmd0;
@@ -5095,7 +5402,9 @@ bool gfx_tex_rect_and_flip_handler_rdp(F3DGfx** cmd0) {
     dsdx = C1(16, 16);
     dtdy = C1(0, 16);
 
-    gfx->GfxDpTextureRectangle(ulx, uly, lrx, lry, tile, uls, ult, dsdx, dtdy, opcode == RDP_G_TEXRECTFLIP);
+    gfx->GfxDpTextureRectangle(rect.ulx, rect.uly, rect.lrx, rect.lry, tile, uls, ult, dsdx, dtdy,
+                               opcode == RDP_G_TEXRECTFLIP);
+    gfx->mPass->rectangles.back().command = rect;
     return false;
 }
 
@@ -5103,23 +5412,20 @@ bool gfx_tex_rect_wide_handler_custom(F3DGfx** cmd0) {
     Interpreter* gfx = mInstance;
     F3DGfx* cmd = *cmd0;
     int8_t opcode = (int8_t)(cmd->words.w0 >> 24);
-    int32_t lrx, lry, tile, ulx, uly;
+    const MovedRectangle rect = ReadTextureRectangle(cmd);
+    int32_t tile;
     uint32_t uls, ult, dsdx, dtdy;
 
-    lrx = static_cast<int32_t>((C0(0, 24) << 8)) >> 8;
-    lry = static_cast<int32_t>((C1(0, 24) << 8)) >> 8;
     tile = C1(24, 3);
-    ++(*cmd0);
-    cmd = *cmd0;
-    ulx = static_cast<int32_t>((C0(0, 24) << 8)) >> 8;
-    uly = static_cast<int32_t>((C1(0, 24) << 8)) >> 8;
-    ++(*cmd0);
+    (*cmd0) += 2;
     cmd = *cmd0;
     uls = C0(16, 16);
     ult = C0(0, 16);
     dsdx = C1(16, 16);
     dtdy = C1(0, 16);
-    gfx->GfxDpTextureRectangle(ulx, uly, lrx, lry, tile, uls, ult, dsdx, dtdy, opcode == RDP_G_TEXRECTFLIP);
+    gfx->GfxDpTextureRectangle(rect.ulx, rect.uly, rect.lrx, rect.lry, tile, uls, ult, dsdx, dtdy,
+                               opcode == RDP_G_TEXRECTFLIP);
+    gfx->mPass->rectangles.back().command = rect;
     return false;
 }
 
@@ -5605,20 +5911,24 @@ void Interpreter::SpReset() {
     while (!mShaderStack.empty()) {
         mShaderStack.pop();
     }
-    mRsp->modelview_matrix_stack_size = 1;
-    mRsp->current_num_lights = 2;
-    mRsp->lights_changed = true;
+    ResetRsp(*mRsp);
+}
+
+void Interpreter::ResetRsp(RSP& rsp) {
+    rsp.modelview_matrix_stack_size = 1;
+    rsp.current_num_lights = 2;
+    rsp.lights_changed = true;
     // Transposed from the SDK basis on purpose: lookat[0] is LOOKATX and drives S.
     // Only games that never send a lookat see these, and MK64 matches output with them.
     // TODO: Use ucode DMEM defaults from hardware.
-    mRsp->lookat[0].dir[0] = 0;
-    mRsp->lookat[0].dir[1] = 127;
-    mRsp->lookat[0].dir[2] = 0;
-    mRsp->lookat[1].dir[0] = 127;
-    mRsp->lookat[1].dir[1] = 0;
-    mRsp->lookat[1].dir[2] = 0;
-    CalculateNormalDir(&mRsp->lookat[0], mRsp->current_lookat_coeffs[0]);
-    CalculateNormalDir(&mRsp->lookat[1], mRsp->current_lookat_coeffs[1]);
+    rsp.lookat[0].dir[0] = 0;
+    rsp.lookat[0].dir[1] = 127;
+    rsp.lookat[0].dir[2] = 0;
+    rsp.lookat[1].dir[0] = 127;
+    rsp.lookat[1].dir[1] = 0;
+    rsp.lookat[1].dir[2] = 0;
+    CalculateNormalDir(rsp, &rsp.lookat[0], rsp.current_lookat_coeffs[0]);
+    CalculateNormalDir(rsp, &rsp.lookat[1], rsp.current_lookat_coeffs[1]);
 }
 
 void Interpreter::RegisterFbTexture(const void* cpuAddr, int fbId) {
@@ -5675,7 +5985,7 @@ void Interpreter::Destroy() {
     mWapi->Destroy();
 
     // Texture cache and loaded textures store references to Resources which need to be unreferenced.
-    TextureCacheClear();
+    ClearTextures();
     mRdp->texture_to_load.raw_tex_metadata.resource = nullptr;
     mRdp->loaded_texture[0].raw_tex_metadata.resource = nullptr;
     mRdp->loaded_texture[1].raw_tex_metadata.resource = nullptr;
@@ -5780,29 +6090,22 @@ void Interpreter::StartFrame() {
             fb.second.applied_height = mCurDimensions.height;
         }
     }
-
-    mFbActive = false;
-    mGameDepthFb = -1;
 }
 
 GfxExecStack g_exec_stack = {};
 
-void Interpreter::RunGuiOnly() {
-    SpReset();
-
+void Interpreter::StartPass() {
     mGetPixelDepthPending.clear();
     mGetPixelDepthCached.clear();
 
     mRapi->UpdateFramebufferParameters(0, mGfxCurrentWindowDimensions.width, mGfxCurrentWindowDimensions.height, 1,
                                        false, true, true, !mRendersToFb);
     mRapi->StartFrame();
-    mRapi->StartDrawToFramebuffer(mRendersToFb ? mGameFb : 0, (float)mCurDimensions.height / mNativeDimensions.height);
+    StartDrawToFramebuffer(mRendersToFb ? mGameFb : 0, (float)mCurDimensions.height / mNativeDimensions.height);
     mRapi->ClearFramebuffer(true, true);
-    mRdp->viewport_or_scissor_changed = true;
-    mRenderingState.viewport = {};
-    mRenderingState.scissor = {};
+}
 
-    Flush();
+void Interpreter::EndPass() {
     mGfxFrameBuffer = 0;
 
     if (mRendersToFb) {
@@ -5818,31 +6121,70 @@ void Interpreter::RunGuiOnly() {
         } else {
             mGfxFrameBuffer = (uintptr_t)mRapi->GetFramebufferTextureId(mGameFb);
         }
-    } else if (mFbActive) {
-        // Failsafe reset to main framebuffer to prevent softlocking the renderer
-        mFbActive = 0;
-        mRapi->StartDrawToFramebuffer(0, 1);
-
-        assert(0 && "active framebuffer was never reset back to original");
     }
 }
 
+void Interpreter::RunGuiOnly() {
+    StartPass();
+    EndPass();
+}
+
 void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_replacements) {
+    Record(commands, mtx_replacements, mRunPass);
+    DrawPass(mRunPass);
+}
+
+// Reads the commands into the pass. It can run while Draw draws the pass before, once SetDrawThread is set.
+void Interpreter::Record(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_replacements, RecordedPass& pass) {
+    mPass = &pass;
+    pass.numBatches = 0;
+    pass.framebufferSteps.clear();
+    pass.transforms.clear();
+    pass.matrixSteps.clear();
+    pass.shadedLoads.clear();
+    pass.shadedSources.clear();
+    pass.shadedVertices.clear();
+    pass.shadedEmits.clear();
+    pass.movingEmits.clear();
+    pass.rectangles.clear();
+    pass.setups.clear();
+    std::sort(pass.movingVertices.begin(), pass.movingVertices.end(),
+              [](const auto& a, const auto& b) { return a.data() < b.data(); });
+
+    mRecordSerial++;
+    std::erase_if(mRetiredTextures, [this](const RetiredTexture& retired) {
+        if (mRecordSerial - retired.record < 2) {
+            return false;
+        }
+        mTextureCache.free_texture_ids[retired.layered].push_back(retired.id);
+        return true;
+    });
+    if (mMipmapsEnabled != mMipmapsWanted) {
+        mMipmapsEnabled = mMipmapsWanted;
+        mTileState++;
+        mClearTextures = true;
+    }
+    if (mClearTextures.exchange(false)) {
+        ClearTextures();
+    }
+    if (mClearShaders.exchange(false)) {
+        mColorCombinerPool.clear();
+        mPrevCombiner = mColorCombinerPool.end();
+        OnDrawThread([this] {
+            mShaderCacheClears++;
+            mRenderingState.mShaderProgram = nullptr;
+            mRapi->ClearShaderCache();
+        });
+    }
+    pass.shaderCacheClears = mShaderCacheClears;
+
     SpReset();
-
-    mGetPixelDepthPending.clear();
-    mGetPixelDepthCached.clear();
-
     mCurMtxReplacements = &mtx_replacements;
-
-    mRapi->UpdateFramebufferParameters(0, mGfxCurrentWindowDimensions.width, mGfxCurrentWindowDimensions.height, 1,
-                                       false, true, true, !mRendersToFb);
-    mRapi->StartFrame();
-    mRapi->StartDrawToFramebuffer(mRendersToFb ? mGameFb : 0, (float)mCurDimensions.height / mNativeDimensions.height);
-    mRapi->ClearFramebuffer(true, true);
-    mRdp->viewport_or_scissor_changed = true;
-    mRenderingState.viewport = {};
-    mRenderingState.scissor = {};
+    mFbActive = false;
+    mGameDepthFb = -1;
+    mClip = mRapi->GetClipParameters(mRendersToFb ? mGameFb : 0);
+    mFirstOpen = 0;
+    mTransformDirty = true;
     mDrawSetupDirty = true;
 
     auto dbg = mGfxDebugger;
@@ -5857,7 +6199,7 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
                 // soft locking the renderer
                 if (mFbActive) {
                     mFbActive = 0;
-                    mRapi->StartDrawToFramebuffer(mRendersToFb ? mGameFb : 0, 1);
+                    SetTarget(mRendersToFb ? mGameFb : 0, 1);
                 }
 
                 break;
@@ -5868,29 +6210,121 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
     }
 
     Flush();
-    mGfxFrameBuffer = 0;
     currentDir = std::stack<std::string>();
-
-    if (mRendersToFb) {
-        mRapi->StartDrawToFramebuffer(0, 1);
-        mRapi->ClearFramebuffer(true, true);
-        if (mMsaaLevel > 1) {
-            if (!ViewportMatchesRendererResolution()) {
-                mRapi->ResolveMSAAColorBuffer(mGameFbMsaaResolved, mGameFb);
-                mGfxFrameBuffer = (uintptr_t)mRapi->GetFramebufferTextureId(mGameFbMsaaResolved);
-            } else {
-                mRapi->ResolveMSAAColorBuffer(0, mGameFb);
-            }
-        } else {
-            mGfxFrameBuffer = (uintptr_t)mRapi->GetFramebufferTextureId(mGameFb);
-        }
-    } else if (mFbActive) {
+    if (mFbActive) {
         // Failsafe reset to main framebuffer to prevent softlocking the renderer
-        mFbActive = 0;
-        mRapi->StartDrawToFramebuffer(0, 1);
+        mFbActive = false;
+        SetTarget(mRendersToFb ? mGameFb : 0, 1);
 
         assert(0 && "active framebuffer was never reset back to original");
     }
+}
+
+// Draws the pass, any number of times. Of the memory its commands used, only the moving vertices still have to be
+// there. False, with nothing drawn, when the shader cache was cleared after the Record.
+bool Interpreter::Draw(RecordedPass& pass, const std::unordered_map<Mtx*, MtxF>& mtx_replacements,
+                       std::span<const MovedRectangle> rectangles) {
+    if (pass.shaderCacheClears != mShaderCacheClears) {
+        return false;
+    }
+    MovePass(pass, mtx_replacements, rectangles);
+    DrawPass(pass);
+    return true;
+}
+
+static void MoveRectangle(const RecordedPass& pass, DrawnRectangle& rect, const MovedRectangle& moved) {
+    rect.ulx += moved.ulx - rect.command.ulx;
+    rect.uly += moved.uly - rect.command.uly;
+    rect.lrx += moved.lrx - rect.command.lrx;
+    rect.lry += moved.lry - rect.command.lry;
+    rect.command = moved;
+    float corners[4][2], uvs[4][2], wraps[2][2];
+    Interpreter::PlaceRectangle(rect, corners);
+    GetTextureRectangleUvs(rect, uvs);
+    const DrawSetup& setup = pass.setups[rect.setup];
+    GetWraps(setup, std::min({ uvs[0][0], uvs[1][0], uvs[2][0] }), std::min({ uvs[0][1], uvs[1][1], uvs[2][1] }),
+             wraps);
+    for (int i = 0; i < 4; i++) {
+        const uint16_t vertex = rect.corners[i];
+        auto& corner = rect.batch->corners[rect.batch->sources[vertex].position[0]];
+        corner[0] = corners[i][0];
+        corner[1] = corners[i][1];
+        float* out = &rect.batch->floats[vertex * setup.numFloats];
+        WriteUvs(setup, uvs[i][0], uvs[i][1], out);
+        SubtractWraps(setup, wraps, out);
+    }
+}
+
+void Interpreter::MovePass(RecordedPass& pass, const std::unordered_map<Mtx*, MtxF>& mtx_replacements,
+                           std::span<const MovedRectangle> rectangles) {
+    RSP& rsp = *mDrawRsp;
+    ResetRsp(rsp);
+    pass.transforms.clear();
+    size_t shadedLoad = 0;
+    for (const MatrixStep& step : pass.matrixSteps) {
+        switch (step.kind) {
+            case MatrixStep::Kind::Load: {
+                float replacement[4][4];
+                LoadMatrix(rsp, step,
+                           FindReplacement(mtx_replacements, step.addr, replacement) ? replacement : step.matrix);
+                break;
+            }
+            case MatrixStep::Kind::Pop:
+                PopMatrix(rsp, step.count);
+                break;
+            case MatrixStep::Kind::Transform:
+                AddTransform(rsp, step.fitX, pass.transforms);
+                break;
+            case MatrixStep::Kind::Shade: {
+                const ShadedLoad& load = pass.shadedLoads[shadedLoad++];
+                rsp.geometry_mode = load.geometry_mode;
+                rsp.fog_mul = load.fog_mul;
+                rsp.fog_offset = load.fog_offset;
+                rsp.texture_scaling_factor = { load.scaleS, load.scaleT };
+                rsp.current_num_lights = load.numLights;
+                memcpy(rsp.lookat, load.lookat, sizeof(load.lookat));
+                memcpy(rsp.current_lights, load.lights, sizeof(load.lights));
+                rsp.lights_changed = true;
+                F3DVtx* vertices = &pass.shadedSources[load.first];
+                if (load.moving != nullptr) {
+                    std::copy_n(load.moving, load.count, vertices);
+                }
+                ShadeVertices(rsp, load.count, &pass.shadedVertices[load.first], vertices);
+                break;
+            }
+        }
+    }
+
+    for (const MovingEmit& emit : pass.movingEmits) {
+        for (int k = 0; k < 3; k++) {
+            emit.batch->sources[emit.vertex].position[k] = emit.from->v.ob[k];
+        }
+    }
+    for (const ShadedEmit& emit : pass.shadedEmits) {
+        WriteShading(pass.setups[emit.setup], pass.shadedVertices[emit.shaded],
+                     &emit.batch->floats[emit.vertex * emit.batch->numFloats]);
+    }
+    for (const MovedRectangle& moved : rectangles) {
+        for (DrawnRectangle& rect : pass.rectangles) {
+            if (rect.command.cmd == moved.cmd) {
+                MoveRectangle(pass, rect, moved);
+            }
+        }
+    }
+}
+
+void Interpreter::DrawPass(const RecordedPass& pass) {
+    StartPass();
+    auto step = pass.framebufferSteps.begin();
+    for (size_t i = 0; i <= pass.numBatches; i++) {
+        for (; step != pass.framebufferSteps.end() && step->batch == i; ++step) {
+            step->run();
+        }
+        if (i < pass.numBatches) {
+            DrawBatch(pass, *pass.batches[i]);
+        }
+    }
+    EndPass();
 }
 
 void Interpreter::EndFrame() {
@@ -5943,17 +6377,18 @@ void Interpreter::SetFrameBuffer(int fb, float noiseScale) {
     const auto it = mFrameBuffers.find(fb);
     if (it != mFrameBuffers.end() && it->second.gameDepth) {
         // Not cleared: the depth buffer is the game's
-        mRapi->StartDrawToFramebuffer(fb, (float)mCurDimensions.height / mNativeDimensions.height);
+        SetTarget(fb, (float)mCurDimensions.height / mNativeDimensions.height);
         mGameDepthFb = fb;
         return;
     }
-    mRapi->StartDrawToFramebuffer(fb, noiseScale);
-    mRapi->ClearFramebuffer(false, true);
+    SetTarget(fb, noiseScale);
+    ChangeFramebuffer([this] { mRapi->ClearFramebuffer(false, true); });
 }
 
 void Interpreter::EndGameDepthFrameBuffer() {
     if (mGameDepthFb >= 0 && mMsaaLevel > 1) {
-        mRapi->ResolveMSAAColorBuffer(mFrameBuffers[mGameDepthFb].resolvedFb, mGameDepthFb);
+        const int resolvedFb = mFrameBuffers[mGameDepthFb].resolvedFb, fb = mGameDepthFb;
+        ChangeFramebuffer([this, resolvedFb, fb] { mRapi->ResolveMSAAColorBuffer(resolvedFb, fb); });
     }
     mGameDepthFb = -1;
 }
@@ -5998,7 +6433,9 @@ void Interpreter::CopyFrameBuffer(int fb_dst_id, int fb_src_id, bool copyOnce, b
     dstX1 = mCurDimensions.width;
     dstY1 = mCurDimensions.height;
 
-    mRapi->CopyFramebuffer(fb_dst_id, fb_src_id, srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1);
+    ChangeFramebuffer([=, this] {
+        mRapi->CopyFramebuffer(fb_dst_id, fb_src_id, srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1);
+    });
 
     // Set the copied pointer if we have one
     if (hasCopiedPtr != nullptr) {
@@ -6007,7 +6444,7 @@ void Interpreter::CopyFrameBuffer(int fb_dst_id, int fb_src_id, bool copyOnce, b
 }
 
 void Interpreter::ResetFrameBuffer() {
-    mRapi->StartDrawToFramebuffer(0, (float)mCurDimensions.height / mNativeDimensions.height);
+    SetTarget(0, (float)mCurDimensions.height / mNativeDimensions.height);
 }
 
 void Interpreter::AdjustPixelDepthCoordinates(float& x, float& y) {

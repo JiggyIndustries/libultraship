@@ -77,7 +77,7 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     ~GfxRenderingAPIOGL() override = default;
     const char* GetName() override;
     int GetMaxTextureSize() override;
-    GfxClipParameters GetClipParameters() override;
+    GfxClipParameters GetClipParameters(int fbId) override;
     void UnloadShader(ShaderProgram* oldPrg) override;
     void LoadShader(ShaderProgram* newPrg) override;
     ShaderProgram* CreateAndLoadNewShader(uint64_t shaderId0, uint64_t shaderId1) override;
@@ -105,7 +105,8 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     void SetViewport(int x, int y, int width, int height) override;
     void SetScissor(int x, int y, int width, int height) override;
     void SetUseAlpha(bool useAlpha) override;
-    void DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) override;
+    float* MapVertices(size_t numVertices, size_t floatsPerVertex, size_t numIndices) override;
+    void DrawTriangles(const uint16_t* indices, size_t numIndices) override;
     void Init() override;
     void OnResize() override;
     void StartFrame() override;
@@ -144,7 +145,6 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     GLuint CreateTextureArray(const TextureArrayKind& kind, uint32_t layers);
     void InitStream();
     size_t NextStreamPart();
-    size_t StreamVertices(const float* vertices, size_t count, size_t stride);
 
     std::vector<TextureInfo> textures;
     GLuint mCurrentTextureIds[SHADER_MAX_TEXTURES] = {};
@@ -165,6 +165,8 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     GLuint mOpenglVbo = 0;
     static constexpr int kStreamParts = 4;
     size_t mStreamAt = 0;
+    char* mMapped = nullptr; // a draw's vertices, and then its indices
+    size_t mMappedAt, mMappedVertices, mMappedStride;
     char* mStreamMap = nullptr; // null where the driver can't keep a buffer mapped
     int mStreamPart = 0;
     GLsync mStreamFences[kStreamParts] = {};

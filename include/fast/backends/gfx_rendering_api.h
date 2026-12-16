@@ -32,7 +32,7 @@ class GfxRenderingAPI {
     virtual ~GfxRenderingAPI() = default;
     virtual const char* GetName() = 0;
     virtual int GetMaxTextureSize() = 0;
-    virtual GfxClipParameters GetClipParameters() = 0;
+    virtual GfxClipParameters GetClipParameters(int fbId) = 0;
     virtual void UnloadShader(ShaderProgram* oldPrg) = 0;
     virtual void LoadShader(ShaderProgram* newPrg) = 0;
     virtual void ClearShaderCache() = 0;
@@ -69,7 +69,11 @@ class GfxRenderingAPI {
     virtual void SetViewport(int x, int y, int width, int height) = 0;
     virtual void SetScissor(int x, int y, int width, int height) = 0;
     virtual void SetUseAlpha(bool useAlpha) = 0;
-    virtual void DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) = 0;
+    // Room for the vertices of one draw, with four floats to spare. Reading from it can be slow. Each call is followed by
+    // a DrawTriangles.
+    virtual float* MapVertices(size_t numVertices, size_t floatsPerVertex, size_t numIndices) = 0;
+    // Draws the mapped vertices' triangles whose corners turn counterclockwise on the screen. There can be none.
+    virtual void DrawTriangles(const uint16_t* indices, size_t numIndices) = 0;
     virtual void Init() = 0;
     virtual void OnResize() = 0;
     virtual void StartFrame() = 0;

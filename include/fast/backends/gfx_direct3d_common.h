@@ -91,7 +91,7 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     GfxRenderingAPIDX11(GfxWindowBackendDXGI* backend);
     const char* GetName() override;
     int GetMaxTextureSize() override;
-    GfxClipParameters GetClipParameters() override;
+    GfxClipParameters GetClipParameters(int fbId) override;
     void UnloadShader(struct ShaderProgram* oldPrg) override;
     void LoadShader(struct ShaderProgram* newPrg) override;
     struct ShaderProgram* CreateAndLoadNewShader(uint64_t shaderId0, uint64_t shaderId1) override;
@@ -119,7 +119,8 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     void SetViewport(int x, int y, int width, int height) override;
     void SetScissor(int x, int y, int width, int height) override;
     void SetUseAlpha(bool useAlpha) override;
-    void DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) override;
+    float* MapVertices(size_t numVertices, size_t floatsPerVertex, size_t numIndices) override;
+    void DrawTriangles(const uint16_t* indices, size_t numIndices) override;
     void Init() override;
     void OnResize() override;
     void StartFrame() override;
@@ -172,6 +173,8 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
     float mDecalDepthBias = 0.0f;
     Microsoft::WRL::ComPtr<ID3D11Buffer> mVertexBuffer;
     UINT mVertexBufferOffset = 0;
+    uint8_t* mMapped = nullptr; // a draw's vertices, and then its indices
+    UINT mMappedVertices, mMappedStride;
     Microsoft::WRL::ComPtr<ID3D11Buffer> mPerFrameCb;
     Microsoft::WRL::ComPtr<ID3D11Buffer> mPerDrawCb;
     Microsoft::WRL::ComPtr<ID3D11Buffer> mPerPrimDepthCb;
