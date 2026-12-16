@@ -1034,6 +1034,12 @@ void GfxRenderingAPIOGL::UpdateFramebufferParameters(int fb_id, uint32_t width, 
     height = std::max(height, 1U);
     msaa_level = std::min(msaa_level, (uint32_t)mMaxMsaaLevel);
 
+    // This runs for every framebuffer each frame, and binding one can be slow
+    if (fb.width == width && fb.height == height && fb.msaa_level == msaa_level &&
+        fb.has_depth_buffer == has_depth_buffer && fb.invertY == opengl_invertY) {
+        return;
+    }
+
     glBindFramebuffer(GL_FRAMEBUFFER, fb.fbo);
 
     if (fb_id != 0) {
