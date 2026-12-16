@@ -807,7 +807,7 @@ void GfxRenderingAPIDX11::SetUseAlpha(bool use_alpha) {
 
 float* GfxRenderingAPIDX11::MapVertices(size_t numVertices, size_t floatsPerVertex, size_t numIndices) {
     const UINT stride = floatsPerVertex * sizeof(float);
-    const UINT size = numVertices * stride + std::max(numIndices * sizeof(uint16_t), 4 * sizeof(float));
+    const UINT size = numVertices * stride + numIndices * sizeof(uint16_t);
     // DrawIndexed takes a first vertex, so each batch starts on a multiple of its stride
     UINT start = (mVertexBufferOffset + stride - 1) / stride * stride;
     // Discard only when the ring wraps. A discard per batch, hundreds a frame, made Map stall every few seconds.
@@ -834,9 +834,6 @@ void GfxRenderingAPIDX11::DrawTriangles(const uint16_t* indices, size_t numIndic
     const UINT indicesAt = mVertexBufferOffset + mMappedVertices * stride;
     std::copy_n(indices, numIndices, reinterpret_cast<uint16_t*>(mMapped + mMappedVertices * stride));
     mContext->Unmap(mVertexBuffer.Get(), 0);
-    if (numIndices == 0) {
-        return;
-    }
     mVertexBufferOffset = indicesAt + numIndices * sizeof(uint16_t);
 
     // Decal mode picks the comparison below, so a change to it alone changes this state too

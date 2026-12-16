@@ -552,9 +552,6 @@ float* GfxRenderingAPIMetal::MapVertices(size_t numVertices, size_t floatsPerVer
 }
 
 void GfxRenderingAPIMetal::DrawTriangles(const uint16_t* indices, size_t numIndices) {
-    if (numIndices == 0) {
-        return;
-    }
     NS::AutoreleasePool* autorelease_pool = NS::AutoreleasePool::alloc()->init();
     bool textures_changed = false;
 

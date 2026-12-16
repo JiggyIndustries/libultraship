@@ -123,6 +123,14 @@ Interpreter::Interpreter() {
 }
 
 Interpreter::~Interpreter() {
+    if (mWriterThread.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(mWriterMutex);
+            mWriterStop = true;
+        }
+        mWriterCv.notify_all();
+        mWriterThread.join();
+    }
     delete mRsp;
     delete mDrawRsp;
     delete mRdp;
@@ -143,12 +151,16 @@ void Interpreter::Flush() {
     mDrawSetupDirty = true;
 }
 
-// Returns whether any of the batch can be in view.
-bool Interpreter::WriteVertices(const RecordedPass& pass, const TriangleBatch& batch, float* to) {
+void Interpreter::WriteVertices(const RecordedPass& pass, TriangleBatch& batch) {
     float mtx[4][4];
     uint32_t transform = NO_TRANSFORM;
     const float* floats = batch.floats.data();
     const size_t numFloats = batch.numFloats;
+    const size_t room = batch.numVertices * (4 + numFloats) + 4; // with some for what runs past the last vertex
+    if (batch.vertices.size() < room) {
+        batch.vertices.resize(room);
+    }
+    float* to = batch.vertices.data();
     uint32_t inside = 0; // a bit for each side of the view some vertex is inside of
     bool beyond = false;
     for (size_t i = 0; i < batch.numVertices; i++, floats += numFloats, to += 4 + numFloats) {
@@ -177,48 +189,40 @@ bool Interpreter::WriteVertices(const RecordedPass& pass, const TriangleBatch& b
             clip[2] = (clip[2] + w) / 2.0f;
         }
         memcpy(to, clip, sizeof(clip));
-        // In fours, which can run past this vertex into the next one or the spare floats
+        // In fours, which can run past this vertex
         for (size_t k = 0; k < numFloats; k += 4) {
             memcpy(to + 4 + k, floats + k, 4 * sizeof(float));
         }
     }
-    mNearIndices.clear();
-    if (inside != 0b1111) {
-        return false;
-    }
-    if (beyond) {
+    batch.nearIndices.clear();
+    batch.inView = inside == 0b1111;
+    if (batch.inView && beyond) {
         // The backends that clamp depth would draw what is wholly beyond the far plane
-        const auto isBeyond = [&](uint16_t index) {
-            const VertexSource& source = batch.sources[index];
-            if (source.transform == NO_TRANSFORM) {
-                return batch.corners[source.position[0]][2] > batch.corners[source.position[0]][3];
-            }
-            const auto& m = pass.transforms[source.transform].m;
-            const float x = source.position[0], y = source.position[1], z = source.position[2];
-            return x * m[0][2] + y * m[1][2] + z * m[2][2] + m[3][2] >
-                   x * m[0][3] + y * m[1][3] + z * m[2][3] + m[3][3];
+        const auto isBeyond = [&batch, numFloats](uint16_t index) {
+            const float* clip = &batch.vertices[index * (4 + numFloats)];
+            return clip[2] > clip[3];
         };
         for (size_t i = 0; i < batch.numIndices; i += 3) {
             const uint16_t* triangle = &batch.indices[i];
             if (!isBeyond(triangle[0]) || !isBeyond(triangle[1]) || !isBeyond(triangle[2])) {
-                mNearIndices.insert(mNearIndices.end(), triangle, triangle + 3);
+                batch.nearIndices.insert(batch.nearIndices.end(), triangle, triangle + 3);
             }
         }
-        return !mNearIndices.empty();
+        batch.inView = !batch.nearIndices.empty();
     }
-    return true;
 }
 
-void Interpreter::DrawBatch(const RecordedPass& pass, const TriangleBatch& batch) {
-    float* vertices = mRapi->MapVertices(batch.numVertices, 4 + batch.numFloats, batch.numIndices);
+void Interpreter::DrawBatch(const TriangleBatch& batch) {
+    if (!batch.inView) {
+        return;
+    }
+    const uint16_t* indices = batch.nearIndices.empty() ? batch.indices.data() : batch.nearIndices.data();
+    const size_t numIndices = batch.nearIndices.empty() ? batch.numIndices : batch.nearIndices.size();
+    float* vertices = mRapi->MapVertices(batch.numVertices, 4 + batch.numFloats, numIndices);
     if (vertices == nullptr) {
         return;
     }
-    if (!WriteVertices(pass, batch, vertices)) {
-        mRapi->DrawTriangles(nullptr, 0);
-        return;
-    }
-    const std::vector<uint16_t>& indices = mNearIndices.empty() ? batch.indices : mNearIndices;
+    memcpy(vertices, batch.vertices.data(), batch.numVertices * (4 + batch.numFloats) * sizeof(float));
 
     const BatchState& state = batch.state;
     RenderingState& current = mRenderingState;
@@ -276,7 +280,7 @@ void Interpreter::DrawBatch(const RecordedPass& pass, const TriangleBatch& batch
     if (state.primDepth >= 0.0f) {
         mRapi->SetCurrentPrimDepth(state.primDepth);
     }
-    mRapi->DrawTriangles(indices.data(), mNearIndices.empty() ? batch.numIndices : indices.size());
+    mRapi->DrawTriangles(indices, numIndices);
 }
 
 // Without room for a rectangle
@@ -718,6 +722,7 @@ std::shared_ptr<Ship::IResource> Interpreter::ResolveResourceCached(const char* 
     return res;
 }
 
+// Takes effect when the next Record starts, and so does ShaderCacheClear.
 void Interpreter::TextureCacheClear() {
     mClearTextures = true;
 }
@@ -3158,7 +3163,6 @@ void Interpreter::CalcAndSetViewport(const F3DVp_t* viewport) {
     mRdp->viewport_game = mRdp->viewport;
 
     AdjustVIewportOrScissor(&mRdp->viewport);
-
 }
 
 void Interpreter::GfxSpMovememF3dex2(uint8_t index, uint8_t offset, const void* data) {
@@ -3279,7 +3283,6 @@ void Interpreter::GfxDpSetScissor(uint32_t mode, uint32_t ulx, uint32_t uly, uin
     mRdp->scissor_game = mRdp->scissor;
 
     AdjustVIewportOrScissor(&mRdp->scissor);
-
 }
 
 void Interpreter::GfxDpSetTextureImage(uint32_t format, uint32_t size, uint32_t width, const char* texPath,
@@ -6131,7 +6134,7 @@ void Interpreter::RunGuiOnly() {
 
 void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_replacements) {
     Record(commands, mtx_replacements, mRunPass);
-    DrawPass(mRunPass);
+    DrawPass(mRunPass, [] {});
 }
 
 // Reads the commands into the pass. It can run while Draw draws the pass before, once SetDrawThread is set.
@@ -6227,8 +6230,7 @@ bool Interpreter::Draw(RecordedPass& pass, const std::unordered_map<Mtx*, MtxF>&
     if (pass.shaderCacheClears != mShaderCacheClears) {
         return false;
     }
-    MovePass(pass, mtx_replacements, rectangles);
-    DrawPass(pass);
+    DrawPass(pass, [&] { MovePass(pass, mtx_replacements, rectangles); });
     return true;
 }
 
@@ -6313,18 +6315,63 @@ void Interpreter::MovePass(RecordedPass& pass, const std::unordered_map<Mtx*, Mt
     }
 }
 
-void Interpreter::DrawPass(const RecordedPass& pass) {
+// On mWriterThread.
+void Interpreter::WritePasses() {
+    std::unique_lock<std::mutex> lock(mWriterMutex);
+    for (;;) {
+        mWriterCv.wait(lock, [this] { return mWriterPass != nullptr || mWriterStop; });
+        if (mWriterStop) {
+            return;
+        }
+        RecordedPass& pass = *mWriterPass;
+        lock.unlock();
+        (*mWriterMove)();
+        for (size_t i = 0; i < pass.numBatches; i++) {
+            WriteVertices(pass, *pass.batches[i]);
+            {
+                std::lock_guard<std::mutex> written(mWriterMutex);
+                mBatchesWritten = i + 1;
+            }
+            mWriterCv.notify_all();
+        }
+        lock.lock();
+        mWriterPass = nullptr;
+        mWriterCv.notify_all();
+    }
+}
+
+void Interpreter::DrawPass(RecordedPass& pass, const std::function<void()>& move) {
+    if (!mWriterThread.joinable()) {
+        mWriterThread = std::thread(&Interpreter::WritePasses, this);
+    }
+    {
+        std::lock_guard<std::mutex> lock(mWriterMutex);
+        mWriterPass = &pass;
+        mWriterMove = &move;
+        mBatchesWritten = 0;
+    }
+    mWriterCv.notify_all();
+
     StartPass();
+    size_t written = 0;
     auto step = pass.framebufferSteps.begin();
     for (size_t i = 0; i <= pass.numBatches; i++) {
         for (; step != pass.framebufferSteps.end() && step->batch == i; ++step) {
             step->run();
         }
         if (i < pass.numBatches) {
-            DrawBatch(pass, *pass.batches[i]);
+            if (i == written) {
+                std::unique_lock<std::mutex> lock(mWriterMutex);
+                mWriterCv.wait(lock, [this, i] { return mBatchesWritten > i; });
+                written = mBatchesWritten;
+            }
+            DrawBatch(*pass.batches[i]);
         }
     }
     EndPass();
+
+    std::unique_lock<std::mutex> lock(mWriterMutex);
+    mWriterCv.wait(lock, [this] { return mWriterPass == nullptr; });
 }
 
 void Interpreter::EndFrame() {

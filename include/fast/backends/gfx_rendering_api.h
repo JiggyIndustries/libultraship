@@ -69,10 +69,8 @@ class GfxRenderingAPI {
     virtual void SetViewport(int x, int y, int width, int height) = 0;
     virtual void SetScissor(int x, int y, int width, int height) = 0;
     virtual void SetUseAlpha(bool useAlpha) = 0;
-    // Room for the vertices of one draw, with four floats to spare. Reading from it can be slow. Each call is followed by
-    // a DrawTriangles.
+    // Write-only room for the vertices of the DrawTriangles after it, which leaves out triangles that turn clockwise.
     virtual float* MapVertices(size_t numVertices, size_t floatsPerVertex, size_t numIndices) = 0;
-    // Draws the mapped vertices' triangles whose corners turn counterclockwise on the screen. There can be none.
     virtual void DrawTriangles(const uint16_t* indices, size_t numIndices) = 0;
     virtual void Init() = 0;
     virtual void OnResize() = 0;

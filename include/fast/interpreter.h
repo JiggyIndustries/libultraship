@@ -12,9 +12,12 @@
 #include <string_view>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <span>
+#include <thread>
 
 #include "fast/lus_gbi.h"
 #include "fast/types.h"
@@ -473,6 +476,10 @@ struct TriangleBatch {
     std::vector<float> floats;
     std::vector<uint16_t> indices;
     std::vector<std::array<float, 4>> corners; // the positions of rectangles, by VertexSource::position[0]
+
+    bool inView; // set for each Draw by WriteVertices, with the two below
+    std::vector<float> vertices;
+    std::vector<uint16_t> nearIndices; // what is left of indices when some of it is beyond the far plane
 };
 
 struct Transform {
@@ -681,9 +688,10 @@ class Interpreter {
     void SetTarget(int fb, float noiseScale);
     void MovePass(RecordedPass& pass, const std::unordered_map<Mtx*, MtxF>& mtx_replacements,
                   std::span<const MovedRectangle> rectangles);
-    void DrawPass(const RecordedPass& pass);
-    bool WriteVertices(const RecordedPass& pass, const TriangleBatch& batch, float* to);
-    void DrawBatch(const RecordedPass& pass, const TriangleBatch& batch);
+    void DrawPass(RecordedPass& pass, const std::function<void()>& move);
+    void WritePasses();
+    static void WriteVertices(const RecordedPass& pass, TriangleBatch& batch);
+    void DrawBatch(const TriangleBatch& batch);
     void StartDrawToFramebuffer(int fb, float noiseScale);
     void StartPass();
     void EndPass();
@@ -804,6 +812,14 @@ class Interpreter {
     float mTransformFitX{};
     GfxClipParameters mClip{}; // of what is being drawn to
 
+    std::thread mWriterThread;
+    std::mutex mWriterMutex; // the four below
+    std::condition_variable mWriterCv;
+    RecordedPass* mWriterPass{};
+    const std::function<void()>* mWriterMove{};
+    size_t mBatchesWritten{};
+    bool mWriterStop{};
+
     std::function<void(const std::function<void()>&)> mDrawThread;
     std::atomic<bool> mClearTextures{}, mClearShaders{}, mMipmapsWanted{ true };
     std::atomic<uint32_t> mShaderCacheClears{};
@@ -816,7 +832,6 @@ class Interpreter {
     std::vector<RetiredTexture> mRetiredTextures;
 
     std::vector<TextureSampler> mTextureSamplers; // [texture id], for those outside an array
-    std::vector<uint16_t> mNearIndices;
     GfxWindowBackend* mWapi = nullptr;
     GfxRenderingAPI* mRapi = nullptr;
     std::shared_ptr<GfxDebugger> mGfxDebugger;

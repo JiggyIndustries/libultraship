@@ -838,7 +838,7 @@ void GfxRenderingAPIOGL::SetUseAlpha(bool use_alpha) {
 // The attributes point at the buffer's start, so a draw's vertices start on a multiple of their size.
 float* GfxRenderingAPIOGL::MapVertices(size_t numVertices, size_t floatsPerVertex, size_t numIndices) {
     const size_t stride = floatsPerVertex * sizeof(float);
-    const size_t bytes = numVertices * stride + std::max(numIndices * sizeof(uint32_t), 4 * sizeof(float));
+    const size_t bytes = numVertices * stride + numIndices * sizeof(uint32_t);
     const auto align = [stride](size_t at) { return (at + stride - 1) / stride * stride; };
     size_t at = align(mStreamAt);
     if (mStreamMap != nullptr) {
@@ -870,9 +870,6 @@ void GfxRenderingAPIOGL::DrawTriangles(const uint16_t* indices, size_t numIndice
     }
     if (mStreamMap == nullptr) {
         glUnmapBuffer(GL_ARRAY_BUFFER);
-    }
-    if (numIndices == 0) {
-        return;
     }
     mStreamAt = mMappedAt + vertexBytes + numIndices * sizeof(uint32_t);
 
