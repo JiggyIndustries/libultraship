@@ -274,7 +274,15 @@ void ConsoleVariable::CopyVariable(const char* from, const char* to) {
     }
 }
 
+void ConsoleVariable::HoldSaves(bool hold) {
+    mSavesHeld = hold;
+}
+
 void ConsoleVariable::Save() {
+    if (mSavesHeld) {
+        return;
+    }
+
     std::shared_ptr<Config> conf = Context::GetRawInstance()->GetConfig();
 
     for (const auto& variable : mVariables) {

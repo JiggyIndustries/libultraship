@@ -98,6 +98,10 @@ void Controller::ClearAllMappingsForDeviceType(PhysicalDeviceType physicalDevice
 }
 
 void Controller::AddDefaultMappings(PhysicalDeviceType physicalDeviceType) {
+    auto consoleVariables = Ship::Context::GetRawInstance()->GetConsoleVariables();
+
+    // Every mapping saves the whole config as it's added
+    consoleVariables->HoldSaves(true);
     for (auto [bitmask, button] : GetAllButtons()) {
         button->AddDefaultMappings(physicalDeviceType);
     }
@@ -107,8 +111,9 @@ void Controller::AddDefaultMappings(PhysicalDeviceType physicalDeviceType) {
 
     const std::string hasConfigCvarKey =
         StringHelper::Sprintf(CVAR_PREFIX_CONTROLLERS ".Port%d.HasConfig", mPortIndex + 1);
-    Ship::Context::GetRawInstance()->GetConsoleVariables()->SetInteger(hasConfigCvarKey.c_str(), true);
-    Ship::Context::GetRawInstance()->GetConsoleVariables()->Save();
+    consoleVariables->SetInteger(hasConfigCvarKey.c_str(), true);
+    consoleVariables->HoldSaves(false);
+    consoleVariables->Save();
 }
 
 void Controller::ReloadAllMappingsFromConfig() {

@@ -209,6 +209,12 @@ class ConsoleVariable {
     /** @brief Serializes all CVars to the backing JSON config file. */
     void Save();
 
+    /**
+     * @brief Makes Save() do nothing until saves are released. Releasing them saves nothing: call Save() after.
+     * @param hold true to hold saves, false to release them.
+     */
+    void HoldSaves(bool hold);
+
     /** @brief Loads CVars from the backing JSON config file, overwriting in-memory values. */
     void Load();
 
@@ -231,6 +237,7 @@ class ConsoleVariable {
         }
     };
     std::unordered_map<std::string, std::shared_ptr<CVar>, TransparentStringHash, TransparentStringEqual> mVariables;
+    std::atomic<bool> mSavesHeld = false;
 
     struct Override {
         ConsoleVariableType Type;
