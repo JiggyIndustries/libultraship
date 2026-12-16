@@ -520,6 +520,12 @@ static LRESULT CALLBACK gfx_dxgi_wnd_proc(HWND h_wnd, UINT message, WPARAM w_par
             }
             self->mInFocus = false;
             break;
+        case WM_SYSCOMMAND:
+            // Alt opens the window's menu otherwise, and nothing runs until it closes
+            if ((w_param & 0xFFF0) == SC_KEYMENU) {
+                return 0;
+            }
+            return DefWindowProcW(h_wnd, message, w_param, l_param);
         default:
             return DefWindowProcW(h_wnd, message, w_param, l_param);
     }
