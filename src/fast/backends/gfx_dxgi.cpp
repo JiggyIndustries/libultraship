@@ -25,6 +25,7 @@
 #include "ship/config/ConsoleVariable.h"
 #include "ship/config/Config.h"
 #include "ship/Context.h"
+#include "ship/controller/controldeck/ControlDeck.h"
 #include "ship/window/FileDropMgr.h"
 
 #include "libultraship/bridge/controllerbridge.h"
@@ -505,6 +506,7 @@ static LRESULT CALLBACK gfx_dxgi_wnd_proc(HWND h_wnd, UINT message, WPARAM w_par
         case WM_SETFOCUS:
             self->mInFocus = true;
             ControllerUnblockGameInput(ALLOW_BACKGROUND_INPUTS_BLOCK_ID);
+            Ship::Context::GetRawInstance()->GetControlDeck()->SetRumbleMuted(false);
             if (self->mIsMouseCaptured) {
                 self->ApplyMouseCaptureClip();
             }
@@ -514,6 +516,7 @@ static LRESULT CALLBACK gfx_dxgi_wnd_proc(HWND h_wnd, UINT message, WPARAM w_par
                 if (!ctx->GetConsoleVariables()->GetInteger(CVAR_ALLOW_BACKGROUND_INPUTS, 1)) {
                     ControllerBlockGameInput(ALLOW_BACKGROUND_INPUTS_BLOCK_ID);
                 }
+                ctx->GetControlDeck()->SetRumbleMuted(true);
             }
             self->mInFocus = false;
             break;

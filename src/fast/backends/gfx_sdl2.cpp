@@ -654,6 +654,11 @@ void GfxWindowBackendSDL2::HandleSingleEvent(SDL_Event& event) {
                         Close();
                     }
                     break;
+                case SDL_WINDOWEVENT_FOCUS_GAINED:
+                case SDL_WINDOWEVENT_FOCUS_LOST:
+                    Ship::Context::GetRawInstance()->GetControlDeck()->SetRumbleMuted(event.window.event ==
+                                                                                      SDL_WINDOWEVENT_FOCUS_LOST);
+                    break;
             }
             break;
         case SDL_DROPFILE:

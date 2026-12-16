@@ -81,6 +81,12 @@ class ControlDeck {
      */
     void UnblockGameInput(int32_t blockId);
 
+    /**
+     * @brief Mutes or unmutes rumble on every port, for a window that loses or gains focus.
+     * @param muted true to mute, false to unmute.
+     */
+    void SetRumbleMuted(bool muted);
+
     /** @brief Returns true if any blocker has blocked gamepad game input. */
     bool GamepadGameInputBlocked();
 

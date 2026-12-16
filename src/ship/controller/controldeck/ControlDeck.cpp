@@ -109,6 +109,12 @@ void ControlDeck::UnblockGameInput(int32_t blockId) {
     mGameInputBlockers.erase(blockId);
 }
 
+void ControlDeck::SetRumbleMuted(bool muted) {
+    for (auto port : mPorts) {
+        port->GetConnectedController()->GetRumble()->SetMuted(muted);
+    }
+}
+
 std::shared_ptr<ConnectedPhysicalDeviceManager> ControlDeck::GetConnectedPhysicalDeviceManager() {
     return mConnectedPhysicalDeviceManager;
 }

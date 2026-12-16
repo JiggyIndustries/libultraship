@@ -15,14 +15,36 @@ ControllerRumble::~ControllerRumble() {
 }
 
 void ControllerRumble::StartRumble() {
+    std::lock_guard<std::mutex> lock(mRumbleMutex);
+    mStarted = true;
+    if (mMuted) {
+        return;
+    }
     for (auto [id, mapping] : mRumbleMappings) {
         mapping->StartRumble();
     }
 }
 
 void ControllerRumble::StopRumble() {
+    std::lock_guard<std::mutex> lock(mRumbleMutex);
+    mStarted = false;
     for (auto [id, mapping] : mRumbleMappings) {
         mapping->StopRumble();
+    }
+}
+
+void ControllerRumble::SetMuted(bool muted) {
+    std::lock_guard<std::mutex> lock(mRumbleMutex);
+    mMuted = muted;
+    if (!mStarted) {
+        return;
+    }
+    for (auto [id, mapping] : mRumbleMappings) {
+        if (muted) {
+            mapping->StopRumble();
+        } else {
+            mapping->StartRumble();
+        }
     }
 }
 

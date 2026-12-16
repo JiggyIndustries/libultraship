@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <string>
 
@@ -90,6 +91,12 @@ class ControllerRumble {
     void StopRumble();
 
     /**
+     * @brief Keeps rumble off until it is unmuted. One that is still started then comes back.
+     * @param muted true to mute, false to unmute.
+     */
+    void SetMuted(bool muted);
+
+    /**
      * @brief Returns true if any mapping targets the given device type.
      * @param physicalDeviceType Device type to query.
      */
@@ -97,6 +104,9 @@ class ControllerRumble {
 
   private:
     uint8_t mPortIndex;
+    std::mutex mRumbleMutex; // the two below
+    bool mStarted = false;
+    bool mMuted = false;
     std::unordered_map<std::string, std::shared_ptr<ControllerRumbleMapping>> mRumbleMappings;
 };
 } // namespace Ship
