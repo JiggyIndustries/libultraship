@@ -3103,6 +3103,9 @@ void Interpreter::GfxSpExtraGeometryMode(uint32_t clear, uint32_t set) {
     mRsp->extra_geometry_mode |= set;
 }
 
+// Scaling 216 lines to 480 gives 480.00003, which ceilf alone would make 481
+static constexpr float EDGE_TOLERANCE = 0.01f;
+
 void Interpreter::AdjustVIewportOrScissor(XYWidthHeight* area) {
     if (!mFbActive) {
         // Adjust the y origin based on the y-inversion for the active framebuffer
@@ -3121,10 +3124,10 @@ void Interpreter::AdjustVIewportOrScissor(XYWidthHeight* area) {
             const float ry = RATIO_Y(mActiveFrameBuffer, mCurDimensions);
             const float x2 = (area->x + (float)area->width) * rx;
             const float y2 = (area->y + (float)area->height) * ry;
-            area->x = (int16_t)floorf(area->x * rx);
-            area->y = (int16_t)floorf(area->y * ry);
-            area->width = (uint32_t)(ceilf(x2) - area->x);
-            area->height = (uint32_t)(ceilf(y2) - area->y);
+            area->x = (int16_t)floorf(area->x * rx + EDGE_TOLERANCE);
+            area->y = (int16_t)floorf(area->y * ry + EDGE_TOLERANCE);
+            area->width = (uint32_t)(ceilf(x2 - EDGE_TOLERANCE) - area->x);
+            area->height = (uint32_t)(ceilf(y2 - EDGE_TOLERANCE) - area->y);
         }
 
         if (!mRendersToFb || (mMsaaLevel > 1 && !mHasGameDepthFb && mCurDimensions.width == mGameWindowViewport.width &&
@@ -3141,10 +3144,10 @@ void Interpreter::AdjustVIewportOrScissor(XYWidthHeight* area) {
             const float ry = RATIO_Y(mActiveFrameBuffer, mCurDimensions);
             const float x2 = (area->x + (float)area->width) * rx;
             const float y2 = (area->y + (float)area->height) * ry;
-            area->x = (int16_t)floorf(area->x * rx);
-            area->y = (int16_t)floorf(area->y * ry);
-            area->width = (uint32_t)(ceilf(x2) - area->x);
-            area->height = (uint32_t)(ceilf(y2) - area->y);
+            area->x = (int16_t)floorf(area->x * rx + EDGE_TOLERANCE);
+            area->y = (int16_t)floorf(area->y * ry + EDGE_TOLERANCE);
+            area->width = (uint32_t)(ceilf(x2 - EDGE_TOLERANCE) - area->x);
+            area->height = (uint32_t)(ceilf(y2 - EDGE_TOLERANCE) - area->y);
         }
     }
 }
